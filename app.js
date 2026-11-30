@@ -382,6 +382,174 @@ function saveCityReligionDetails(city, catalog = []) {
       `${religion.holyCity ? ", holy city" : ""}`;
   });
 }
+function renderReplayTileTooltip(tooltip, event, container, details) {
+  const bounds = container.getBoundingClientRect();
+  tooltip.innerHTML = details.filter(Boolean).map((detail, index) => `<div class="tile-tooltip-row${index === 0 ? " tile-tooltip-title" : ""}">${typeof detail === "string" ? esc(detail) : detail.html}</div>`).join("");
+  tooltip.hidden = false;
+  tooltip.style.left = `${Math.max(8, Math.min(event.clientX - bounds.left + 14, container.clientWidth - tooltip.offsetWidth - 8))}px`;
+  tooltip.style.top = `${Math.max(8, Math.min(event.clientY - bounds.top + 14, container.clientHeight - tooltip.offsetHeight - 8))}px`;
+}
+function replayTerritoryBoundarySides(owner, neighbors) {
+  return neighbors.filter(([, neighborOwner]) => neighborOwner !== owner);
+}
+function renderCityTerritoryBorderSvg(plots, owner) {
+  const sideOffsets = [[1,0,1],[1,-1,2],[0,-1,3],[-1,0,4],[-1,1,5],[0,1,0]],
+    vertices = [[0,-50],[43.3,-25],[43.3,25],[0,50],[-43.3,25],[-43.3,-25]],
+    byOffset = new Map(plots.map((plot) => [`${plot.dx},${plot.dy}`, plot])),
+    segments = [];
+  for (const plot of plots) {
+    if (plot.tile?.owner !== owner) continue;
+    const boundarySides = replayTerritoryBoundarySides(owner, sideOffsets.map(([dx,dy,edge]) => [edge, byOffset.get(`${plot.dx + dx},${plot.dy + dy}`)?.tile?.owner]));
+    for (const [edge] of boundarySides) {
+      const point = ([x,y]) => `${(plot.cx + x).toFixed(1)} ${(plot.cy + y).toFixed(1)}`;
+      segments.push(`M${point(vertices[edge])}L${point(vertices[(edge + 1) % 6])}`);
+    }
+  }
+  return segments.length ? `<path class="city-work-border-shadow" d="${segments.join("")}"/><path class="city-work-border" d="${segments.join("")}"/>` : "";
+}
+
+function saveGreatPersonThreshold(player, specialist, speed, era) {
+  const speedPercent = ({GAMESPEED_QUICK:67,GAMESPEED_STANDARD:100,GAMESPEED_EPIC:150,GAMESPEED_MARATHON:300})[speed],
+    eraPercent = ({ERA_ANCIENT:100,ERA_CLASSICAL:100,ERA_MEDIEVAL:100,ERA_RENAISSANCE:90,ERA_INDUSTRIAL:80,ERA_MODERN:70,ERA_POSTMODERN:70,ERA_FUTURE:60})[era],
+    counts = player?.greatPersonCounts;
+  if (!speedPercent || !eraPercent) return null;
+  if (!counts) return null;
+  const created = ({SPECIALIST_WRITER:counts.writers,SPECIALIST_ARTIST:counts.artists,SPECIALIST_MUSICIAN:counts.musicians})[specialist?.type] ?? counts.greatPeople;
+  let threshold = 100 + 100 * created;
+  threshold = Math.floor(threshold * speedPercent / 100);
+  threshold = Math.floor(threshold * eraPercent / 100);
+  return threshold;
+}
+function saveCityGrowthThreshold(population, speed, startingEra, minor = false) {
+  const speedPercent = ({GAMESPEED_QUICK:67,GAMESPEED_STANDARD:100,GAMESPEED_EPIC:150,GAMESPEED_MARATHON:300})[speed];
+  if (!speedPercent || !Number.isFinite(population) || population < 1) return null;
+  let value = 15 + (population - 1) * 8 + Math.floor((population - 1) ** 1.5);
+  if (minor) value = Math.floor(value * 1.5);
+  value = Math.floor(value * speedPercent / 100);
+  return Math.floor(value * ({ERA_ANCIENT:100,ERA_CLASSICAL:100,ERA_MEDIEVAL:100,ERA_RENAISSANCE:100,ERA_INDUSTRIAL:100,ERA_MODERN:100,ERA_POSTMODERN:100,ERA_FUTURE:100}[startingEra] || 100) / 100);
+}
+function saveCityCultureThreshold(city, speed, minor = false, player = null) {
+  const speedPercent = ({GAMESPEED_QUICK:67,GAMESPEED_STANDARD:100,GAMESPEED_EPIC:150,GAMESPEED_MARATHON:300})[speed];
+  if (!speedPercent || !Number.isFinite(city?.cultureLevel)) return null;
+  let exponent = 1.1 * (100 + (Number(player?.plotCultureExponentModifier) || 0)) / 100;
+  let value = 15 + Math.floor((city.cultureLevel * 10) ** exponent);
+  if (minor) value = Math.floor(value * 1.5);
+  const modifier = Math.max(-85, (Number(player?.plotCultureCostModifier) || 0) + (Number(city.plotCultureCostModifier) || 0) + (Number(city.religionPlotCultureCostModifier) || 0));
+  value = Math.floor(value * (100 + modifier) / 100);
+  value = Math.floor(value * speedPercent / 100);
+  return value > 10 ? Math.floor(value / 5) * 5 : value;
+}
+function renderSaveCityScreen(city, map, players, religions = [], turn = null, speed = null, startingEra = null, cityNavigation = []) {
+  let unownedOpacity = 50;
+  try {
+    const stored = Number(localStorage.getItem("civ5CityUnownedOpacity"));
+    if (localStorage.getItem("civ5CityUnownedOpacity") !== null && Number.isFinite(stored))
+      unownedOpacity = Math.max(0, Math.min(100, stored));
+  } catch {}
+  const player = players.find((item) => item.slot === city.owner),
+    color = isCssColor(player?.secondaryColor) ? player.secondaryColor : isCssColor(player?.color) ? player.color : "#8b7144",
+    isMinor = player?.civilization === "CIVILIZATION_MINOR" || (player?.civilization || "").startsWith("MINOR_CIV_"),
+    borderColor = isMinor ? player?.secondaryColor || color : player?.color || color,
+    yieldNames = ["Food", "Production", "Gold", "Science", "Culture", "Faith"],
+    yieldIcons = ["ICON_FOOD", "ICON_PRODUCTION", "ICON_GOLD", "ICON_RESEARCH", "ICON_CULTURE", "ICON_FAITH"],
+    yieldFields = ["seaPlot", "riverPlot", "lakePlot", "seaResource", "terrain", "buildings", "specialists", "misc", "religion"],
+    totals = yieldNames.map((_, index) => {
+      const base = yieldFields.reduce((sum, field) => sum + (city.yieldSources?.[field]?.[index] || 0), 0),
+        perPopulation = city.yieldSources?.yieldPerPop?.[index] || 0,
+        religionsWithFollowers = city.religions?.filter((religion) => religion.followers > 0).length || 0,
+        perReligion = city.yieldSources?.yieldPerReligion?.[index] || 0;
+      return base + Math.floor((perPopulation * city.population + perReligion * religionsWithFollowers) / 100);
+    }),
+    coords = [[0,0],[0,1],[1,0],[1,-1],[0,-1],[-1,0],[-1,1],[0,2],[1,1],[2,0],[2,-1],[2,-2],[1,-2],[0,-2],[-1,-1],[-2,0],[-2,1],[-2,2],[-1,2],[0,3],[1,2],[2,1],[3,0],[3,-1],[3,-2],[3,-3],[2,-3],[1,-3],[0,-3],[-1,-2],[-2,-1],[-3,0],[-3,1],[-3,2],[-3,3],[-2,3],[-1,3]],
+    worked = new Set(city.workingPlots || []), forced = new Set(city.forcedWorkingPlots || []),
+    plotTiles = coords.map(([dx, dy], index) => {
+      const y = city.y + dy,
+        x = city.x + dx + (Math.floor(y / 2) - Math.floor(city.y / 2)),
+        tile = x >= 0 && x < map.mapWidth && y >= 0 && y < map.mapHeight ? map.tiles[y * map.mapWidth + x] : null,
+        cx = Math.sqrt(3) * 50 * (dx + dy * 0.5), cy = -75 * dy;
+      return {dx, dy, index, x, y, tile, cx, cy, worked: worked.has(index), forced: forced.has(index)};
+    }),
+    buildings = (city.buildings || []).filter((item) => window.CIV5_BUILDINGS?.[item.hash]),
+    ownerName = player ? civilizationDisplayName(player, city.owner) : `Player ${city.owner + 1}`,
+    majorityReligion = city.religionKnown ? city.religions?.find((religion) => religion.religionId === city.majorityReligionId) : null,
+    religionInfo = majorityReligion && city.majorityReligionId > 0 ? window.CIV5_RELIGIONS?.[city.majorityReligionId] : null;
+  const cityYieldOverlays = [];
+  const plotCards = `<svg class="city-work-map-svg" viewBox="-435 -275 870 550" role="img">${plotTiles.map(({index,tile,cx,cy,x,y,worked:isWorked,forced:isForced}) => {
+    const center = index === 0,
+      yieldValues = tile?.yields?.map((value, i) => ({value, i})).filter((entry) => entry.value) || [],
+      yieldBadges = yieldValues.map(({value, i}, badgeIndex) => `<g class="city-work-yield" transform="translate(${((badgeIndex - (yieldValues.length - 1) / 2) * 14).toFixed(1)} 0)"><image href="assets/civ5-icons/${yieldIcons[i]}.png" x="-6" y="31" width="11" height="11"/><text x="5" y="41">${value}</text></g>`).join(""),
+      tileLayers = tile ? replayTileLayerNames(tile) : null,
+      terrain = tileLayers?.terrain || "",
+      feature = tileLayers?.feature || "",
+      improvement = tile?.improvementName || "",
+      resource = tile?.resourceHash ? saveResourceName(tile.resourceHash) : "",
+      owned = tile?.owner === city.owner,
+      terrainImage = terrain ? `<image class="city-work-terrain" href="assets/terrain/${terrain}.png" x="-43.3" y="-50" width="86.6" height="100" preserveAspectRatio="none" clip-path="url(#city-work-hex)"/>` : `<polygon class="city-work-terrain-fallback" points="0,-50 43.3,-25 43.3,25 0,50 -43.3,25 -43.3,-25" fill="${esc(terrainColor(tile?.typeId))}"/>`,
+      elevationOverlay = tileLayers?.elevation ? `<image class="city-work-elevation" href="assets/terrain/${tileLayers.elevation}.png" x="-43.3" y="-50" width="86.6" height="100" preserveAspectRatio="none" clip-path="url(#city-work-hex)"/>` : "",
+      featureOverlay = ["FOREST", "JUNGLE", "ICE"].includes(feature) ? `<image class="city-work-feature" href="assets/terrain/${feature}.png" x="-43.3" y="-50" width="86.6" height="100" preserveAspectRatio="none" clip-path="url(#city-work-hex)"/>` : "",
+      improvementIcon = improvement ? `<image class="city-work-improvement" href="assets/civ5-icons/IMPROVEMENT_${esc(improvement)}.png" x="7" y="-32" width="31" height="31" preserveAspectRatio="xMidYMid meet"/>` : "",
+      resourceIcon = resource && !resource.startsWith("Unknown resource") ? `<image class="city-work-resource" href="assets/civ5-icons/RESOURCE_${esc(resource.toUpperCase())}.png" x="-37" y="-31" width="26" height="26" preserveAspectRatio="xMidYMid meet"/>` : "",
+      cityIcon = center ? `<image class="city-work-center-icon" href="assets/civ5-icons/CIV_CITY_ICON.png" x="-25" y="-34" width="50" height="50" preserveAspectRatio="xMidYMid meet"/>` : "",
+      citizenMarker = isForced
+        ? `<image class="city-citizen-marker is-locked" href="assets/civ5-icons/Lock.png" x="-18" y="-18" width="36" height="36" preserveAspectRatio="xMidYMid meet"/>`
+        : isWorked && !center
+          ? `<image class="city-citizen-marker" href="assets/civ5-icons/Population.png" x="-18" y="-18" width="36" height="36" preserveAspectRatio="xMidYMid meet"/>`
+          : "",
+      pillagedMark = tile?.improvementPillaged ? `<text class="city-work-pillaged" x="24" y="-7">×</text>` : "";
+    if (yieldBadges) cityYieldOverlays.push(`<g class="city-work-yields" transform="translate(${cx} ${cy})">${yieldBadges}</g>`);
+    return `<g class="city-work-plot${center ? " is-center" : ""}${owned ? " is-owned" : ""}${tile && tile.owner < 0 ? " is-unowned" : ""}${isWorked ? " is-worked" : ""}${isForced ? " is-forced" : ""}" data-tile-index="${tile ? y * map.mapWidth + x : -1}" transform="translate(${cx} ${cy})">${terrainImage}${elevationOverlay}${featureOverlay}${resourceIcon}${improvementIcon}${cityIcon}${citizenMarker}${pillagedMark}<polygon class="city-work-territory" points="0,-50 43.3,-25 43.3,25 0,50 -43.3,25 -43.3,-25"/><polygon class="city-work-hex-outline" points="0,-50 43.3,-25 43.3,25 0,50 -43.3,25 -43.3,-25"/></g>`;
+  }).join("")}${renderCityTerritoryBorderSvg(plotTiles, city.owner)}<g class="city-work-yield-overlay">${cityYieldOverlays.join("")}</g><defs><clipPath id="city-work-hex"><polygon points="0,-50 43.3,-25 43.3,25 0,50 -43.3,25 -43.3,-25"/></clipPath></defs></svg>`;
+  const currentBuilding = buildings.find((item) => item.production > 0 && !(item.real || item.free)),
+    completedBuildings = buildings.filter((item) => item !== currentBuilding && (item.real || item.free)),
+    productionValue = (value) => ((value || 0) / 100).toFixed(2).replace(/\.?0+$/, ""),
+    currentBuildingInfo = currentBuilding ? window.CIV5_BUILDINGS?.[currentBuilding.hash] : null,
+    currentBuildingName = currentBuildingInfo?.name || currentBuildingInfo?.type?.replace(/^BUILDING_/, "").replaceAll("_", " ") || "Building",
+    currentBuildingCost = currentBuildingInfo?.cost,
+    currentBuildingStored = productionValue(currentBuilding?.production),
+    currentBuildingPercent = currentBuildingCost ? Math.max(0, Math.min(100, currentBuilding.production / (currentBuildingCost * 100) * 100)) : 0;
+  const buildingCard = (item) => {
+    const info = window.CIV5_BUILDINGS?.[item.hash] || {type: `BUILDING_${item.hash.toString(16).padStart(8, "0")}`, name: `Building ${item.hash.toString(16).padStart(8, "0")}`},
+      name = info.name || info.type.replace(/^BUILDING_/, "").replaceAll("_", " ").toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase()),
+      status = [item.real > 1 ? `${item.real} built` : "", item.free > 1 ? `${item.free} free` : item.free === 1 ? "Free" : ""].filter(Boolean).join(" · "),
+      specialistData = city.citizens?.buildingSpecialists?.find((entry) => entry.hash === item.hash),
+      specialistCount = Math.min(3, info.specialistCount || 0),
+      specialistRole = ({SPECIALIST_ENGINEER:"engineer",SPECIALIST_SCIENTIST:"scientist",SPECIALIST_MERCHANT:"merchant",SPECIALIST_ARTIST:"artist",SPECIALIST_MUSICIAN:"artist",SPECIALIST_WRITER:"artist"})[info.specialistType] || "worker",
+      specialistIcon = ({SPECIALIST_ENGINEER:"SPECIALIST_ENGINEER.png",SPECIALIST_SCIENTIST:"SPECIALIST_SCIENTIST.png",SPECIALIST_MERCHANT:"SPECIALIST_MERCHANT.png",SPECIALIST_ARTIST:"SPECIALIST_CULTURAL.png",SPECIALIST_WRITER:"SPECIALIST_CULTURAL.png",SPECIALIST_MUSICIAN:"SPECIALIST_CULTURAL.png"})[info.specialistType] || "SPECIALIST_CITIZEN.png",
+      specialistSlots = specialistCount ? `<div class="city-specialist-slots"><span>${Array.from({length: specialistCount}, (_, index) => index < (specialistData?.count || 0) ? `<i class="city-specialist-icon is-${specialistRole}"><img src="assets/city-specialist-icons/${specialistIcon}" alt=""></i>` : `<i class="city-specialist-icon is-empty"><img src="assets/city-specialist-icons/${specialistIcon}" alt=""></i>`).join("")}</span></div>` : "";
+    return `<article class="city-building-card${specialistCount ? ` specialist-${specialistRole}` : ""}">${info.icon ? `<img src="${esc(info.icon)}" alt="">` : '<span class="city-building-mark">▦</span>'}<div><b>${esc(name)}</b>${status ? `<small>${esc(status)}</small>` : ""}${specialistSlots}</div></article>`;
+  };
+  const sectionBuildings = {
+    specialists: completedBuildings.filter((item) => window.CIV5_BUILDINGS[item.hash]?.specialistSection).sort((a, b) => window.CIV5_BUILDINGS[a.hash].name.localeCompare(window.CIV5_BUILDINGS[b.hash].name)),
+    wonders: completedBuildings.filter((item) => window.CIV5_BUILDINGS[item.hash]?.wonder && !window.CIV5_BUILDINGS[item.hash]?.specialistSection).sort((a, b) => window.CIV5_BUILDINGS[a.hash].name.localeCompare(window.CIV5_BUILDINGS[b.hash].name)),
+    ordinary: completedBuildings.filter((item) => !window.CIV5_BUILDINGS[item.hash]?.wonder && !window.CIV5_BUILDINGS[item.hash]?.specialistSection).sort((a, b) => window.CIV5_BUILDINGS[a.hash].name.localeCompare(window.CIV5_BUILDINGS[b.hash].name)),
+  };
+  const cityBuildingSection = (key, title, items, manualControl = false) => !items.length ? "" : `<section class="city-building-section city-collapsible-section"><button class="city-section-header" type="button" data-city-collapse="${key}"><span>${title}</span><span class="city-section-count">${items.length}</span><b class="city-collapse-icon">−</b></button><div class="city-collapse-content" data-city-content="${key}">${manualControl ? `<label class="city-specialist-control"><input type="checkbox" disabled ${city.citizens?.noAutoAssignSpecialists ? "checked" : ""}>Manual control</label>` : ""}<div class="city-building-list">${items.map(buildingCard).join("")}</div></div></section>`;
+  const buildingSections = city.buildings == null
+    ? '<p class="city-empty-note">Building list could not be decoded for this save.</p>'
+    : `${cityBuildingSection("specialists", "Buildings for specialists", sectionBuildings.specialists, true)}${cityBuildingSection("wonders", "Wonders", sectionBuildings.wonders, !sectionBuildings.specialists.length && sectionBuildings.wonders.some((item) => window.CIV5_BUILDINGS[item.hash]?.specialistCount > 0))}${cityBuildingSection("ordinary", "Buildings", sectionBuildings.ordinary)}` || '<p class="city-empty-note">No supported base game buildings found.</p>';
+  const buildingCards = buildingSections;
+  const flags = [city.isCapital ? "Capital" : "", city.puppet ? "Puppet" : "", city.occupied ? "Occupied" : "", city.razingTurns > 0 ? `Razing · ${city.razingTurns} turns` : ""].filter(Boolean),
+    statusIcons = [
+      city.connectedToCapitalThisTurn ? `<img src="assets/civ5-icons/ICON_CONNECTED.png" title="Connected to capital" alt="">` : "",
+      city.razingTurns > 0 ? `<img src="assets/civ5-icons/CITY_FIRING.png" title="Razing · ${city.razingTurns} turns" alt="">` : "",
+      city.occupied ? `<img src="assets/civ5-icons/ICON_OCCUPIED.png" title="Occupied" alt="">` : "",
+      city.resistanceTurns > 0 ? `<img src="assets/civ5-icons/ICON_RESISTANCE.png" title="Resistance · ${city.resistanceTurns} turns" alt="">` : "",
+      city.puppet ? `<img src="assets/civ5-icons/ICON_PUPPET.png" title="Puppet" alt="">` : "",
+    ].filter(Boolean).join(""),
+    cityShield = city.strength > 0 ? `<span class="city-strength-icon"><img src="assets/civ5-icons/ICON_STRENGTH.png" title="City strength" alt=""><b>${Math.floor(city.strength / 100)}</b></span>` : "",
+    religionText = city.religionKnown ? saveCityReligionDetails(city, religions) : ["Religion details unavailable"],
+    growthThreshold = saveCityGrowthThreshold(city.population, speed, startingEra, isMinor),
+    foodStored = (Number(city.food) || 0) / 100,
+    cultureThreshold = saveCityCultureThreshold(city, speed, isMinor, player),
+    cultureStored = Number(city.cultureStored) || 0,
+    growthPercent = growthThreshold ? Math.max(0, Math.min(100, foodStored / growthThreshold * 100)) : 0,
+    culturePercent = cultureThreshold ? Math.max(0, Math.min(100, cultureStored / cultureThreshold * 100)) : 0,
+    growthIcon = `<span class="city-growth-icon" style="--growth-fill:${growthPercent}%"><img class="city-growth-base" src="assets/civ5-icons/Population.png" alt=""><img class="city-growth-gray" src="assets/civ5-icons/Population.png" alt=""></span>`,
+    cityProgress = `<div class="city-border-progress"><svg viewBox="0 0 60 54"><defs><linearGradient id="border-gradient-${city.owner}-${city.id}" x1="0" y1="54" x2="0" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#990e93"/><stop offset="1" stop-color="#ffb3fd"/></linearGradient><clipPath id="border-fill-${city.owner}-${city.id}"><polygon points="30,2 57,16 57,38 30,52 3,38 3,16"/></clipPath></defs><polygon class="city-border-hex-base" points="30,2 57,16 57,38 30,52 3,38 3,16"/><rect class="city-border-hex-fill" x="3" y="${(54 - 50 * culturePercent / 100).toFixed(2)}" width="54" height="${(50 * culturePercent / 100).toFixed(2)}" clip-path="url(#border-fill-${city.owner}-${city.id})" fill="url(#border-gradient-${city.owner}-${city.id})"/><polygon class="city-border-hex-outline" points="30,2 57,16 57,38 30,52 3,38 3,16"/></svg><span><b>Border expansion</b><small>${cultureStored}${cultureThreshold ? ` / ${cultureThreshold}` : ""}</small></span></div>`,
+    yieldCards = yieldNames.map((name, index) => `<div class="city-yield-card"><img src="assets/civ5-icons/${yieldIcons[index]}.png" alt=""><span>${name}</span><b>${totals[index]}</b>${index === 4 ? cityProgress : ""}</div>`).join("");
+  const acquiredRow = city.acquired != null && city.acquired !== city.founded ? `<div class="city-fact-row"><span>Acquired</span><b>Turn ${city.acquired}</b></div>` : "";
+  return `<div class="city-screen" style="--city-color:${color};--city-border:${isCssColor(borderColor) ? borderColor : color};--unowned-alpha:${unownedOpacity / 100}"><div class="city-game-topbar"><span class="city-topbar-civ">${player?.civilization ? `<img src="assets/civ-icons/${esc(civilizationIconSlug(player.civilization))}.png" alt="">` : ""}</span><span class="city-topbar-owner">${esc(ownerName)}</span><span class="city-topbar-divider"></span><span class="city-topbar-spacer"></span><span class="city-topbar-turn">TURN ${turn ?? "—"}</span></div><div class="city-game-layout"><aside class="city-game-sidebar city-left-sidebar"><section class="city-game-panel city-population-panel"><div class="city-population-heading">${growthIcon}<div><b>${city.population} Citizens</b></div></div>${city.citizens?.defaultSpecialists ? `<div class="city-unemployed"><b>Unemployed citizens · ${city.citizens.defaultSpecialists}</b><small>Not assigned to a plot or building</small><span>${Array.from({length: city.citizens.defaultSpecialists}, (_, index) => `<i><img src="assets/city-specialist-icons/SPECIALIST_CITIZEN.png" alt=""></i>`).join("")}</span></div>` : ""}<div class="city-status-badges">${flags.map((flag) => `<span>${esc(flag)}</span>`).join("") || `<span>Growing city</span>`}</div>${city.citizens?.avoidGrowth ? `<div class="city-avoid-growth">Avoid Growth</div>` : ""}</section><section class="city-game-panel city-yield-panel"><h3>City yields</h3><div class="city-yield-grid">${yieldCards}</div></section><section class="city-game-panel city-facts-panel"><h3>City status</h3><div class="city-fact-row"><span>Food stored</span><b>${city.food == null ? "—" : (city.food / 100).toFixed(2).replace(/\.?0+$/, "")}</b></div><div class="city-fact-row"><span>Food carried over</span><b>${city.foodKept ?? "—"}</b></div><div class="city-fact-row"><span>Production stored</span><b>${city.overflowProduction == null ? "—" : productionValue(city.overflowProduction)}</b></div><div class="city-fact-row"><span>Founded</span><b>Turn ${city.founded ?? "—"}</b></div>${acquiredRow}<div class="city-fact-row"><span>Highest population</span><b>${city.highestPopulation ?? "—"}</b></div><h3 class="city-religion-heading">Religion</h3><div class="city-religion-list">${religionText.map((line) => `<div>${esc(line)}</div>`).join("")}</div></section>${currentBuilding ? `<section class="city-game-panel city-production-panel"><h3>Building</h3><div class="city-current-production">${currentBuildingInfo?.icon ? `<img src="${esc(currentBuildingInfo.icon)}" alt="">` : '<span class="city-building-mark">▦</span>'}<div><b>${esc(currentBuildingName)}</b><span class="city-production-progress"><i style="width:${currentBuildingPercent.toFixed(2)}%"></i></span><small>${currentBuildingStored}${currentBuildingCost ? ` / ${currentBuildingCost}` : ""} production${currentBuildingCost ? "" : " invested"}</small></div></div></section>` : ""}</aside><main class="city-world-panel"><div class="city-world-banner"><small>${esc(ownerName)}</small>${statusIcons ? `<div class="city-status-icons">${statusIcons}</div>` : ""}${cityNavigation.length > 1 ? `<button class="city-nav-arrow is-prev" type="button" data-city-step="-1">‹</button>` : ""}${cityShield ? `<div class="city-shield-row">${cityShield}</div>` : ""}<h1>${esc(saveCityDisplayName(city.name))}${religionInfo?.name ? ` <img class="city-banner-religion" src="assets/religion-icons/${esc(religionInfo.name.replaceAll(" ", "_"))}.png" alt="">` : ""}</h1>${cityNavigation.length > 1 ? `<button class="city-nav-arrow is-next" type="button" data-city-step="1">›</button>` : ""}<div>${flags.map((flag) => `<span>${esc(flag)}</span>`).join(" · ") || `Population ${city.population}`}</div></div><div class="city-world-map">${plotCards}</div><div class="city-world-legend"><span><i class="owned"></i>City territory</span><span><img src="assets/civ5-icons/Population.png" alt="">Citizen</span><span><img src="assets/civ5-icons/Lock.png" alt="">Forced citizen</span><label class="city-unowned-opacity">Unowned tiles <input class="city-unowned-opacity-input" type="range" min="0" max="100" value="${unownedOpacity}"><output>${unownedOpacity}%</output></label></div><button class="city-return-button" type="button">RETURN TO MAP</button></main><aside class="city-game-sidebar city-right-sidebar"><section class="city-game-panel city-buildings-panel"><h3>Buildings and wonders <small>${completedBuildings.filter((item) => item.real || item.free).length}</small></h3><div class="city-building-list">${buildingCards}</div></section></div></div>`;
+}
 function yieldReplayTask() {
   if (typeof globalThis.scheduler?.yield === "function") return globalThis.scheduler.yield();
   if (typeof MessageChannel !== "undefined") return new Promise((resolve) => {
@@ -1261,7 +1429,7 @@ function renderTab(tab, { navigate = false } = {}) {
       if (name === "map" && current.saveMap) {
         const turn = current.header.turn;
         const displayMap = current.saveMap;
-        renderReplayTab("map", { header: { startTurn: turn, endTurn: turn, players: current.header.players, turn, saveMode: true }, replay: {...displayMap, events: []} }, content);
+        renderReplayTab("map", { header: { startTurn: turn, endTurn: turn, turn, players: current.header.players, speed: current.header.speed, startingEra: current.header.startingEra, saveMode: true }, replay: {...displayMap, events: []} }, content);
         const integrityFindings = (current.saveMap.integrityFindings || current.saveMap.anomalies)
           .filter((item) => item.type !== "plot-record-decode-error");
         if (integrityFindings.length) {
@@ -1756,6 +1924,26 @@ function renderReplayTab(tab, d, box) {
     tileDialog.addEventListener("click", (event) => {
       if (event.target === tileDialog) tileDialog.close();
     });
+    const cityDialog = document.createElement("dialog");
+    cityDialog.className = "animated-dialog city-details-dialog";
+    cityDialog.innerHTML = '<header><h2>City</h2><button type="button" class="tile-details-close">×</button></header><div class="city-details-content"></div>';
+    box.append(cityDialog);
+    let pageOverflowBeforeCityDialog = "";
+    cityDialog.querySelector(".tile-details-close").addEventListener("click", () => cityDialog.close());
+    cityDialog.addEventListener("close", () => {
+      document.documentElement.style.overflow = pageOverflowBeforeCityDialog;
+    });
+    cityDialog.addEventListener("click", (event) => {
+      if (event.target === cityDialog) cityDialog.close();
+    });
+    cityDialog.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-city-collapse]");
+      if (!button || !cityDialog.contains(button)) return;
+      const section = button.closest(".city-collapsible-section"), content = section?.querySelector(".city-collapse-content");
+      if (!content) return;
+      content.hidden = !content.hidden;
+      button.querySelector(".city-collapse-icon").textContent = content.hidden ? "+" : "−";
+    });
     const hasMapHistory = !h.saveMode && h.startTurn < h.endTurn && r.events.length > 0;
     if (!hasMapHistory) {
       const timeline = box.querySelector(".map-timeline");
@@ -1906,6 +2094,7 @@ function renderReplayTab(tab, d, box) {
     let territoryOpacity = Number(opacityRange.value),
       currentOwners = new Map(),
       currentCities = new Map(),
+      currentCityLabelHits = [],
       focusTileKey = null,
       focusTimer = 0,
       focusFrame = 0,
@@ -2121,6 +2310,7 @@ function renderReplayTab(tab, d, box) {
       saveMapUpdateVersion = 0;
     const drawStaticLayers = () => {
       const generation = ++staticDrawGeneration;
+      const cityLabelHits = [];
       const tiles = r.tiles;
       const staticLayerNames = ["terrain", "elevation", "cities", "features", "grid", "rivers", "routes", "icons"];
       const drawLayers = Object.fromEntries(staticLayerNames.map((name) => {
@@ -2206,7 +2396,8 @@ function renderReplayTab(tab, d, box) {
         traceReplayHex(drawLayers.terrain.ctx, cx, cy, radius);
         drawLayers.terrain.ctx.save();
         drawLayers.terrain.ctx.clip();
-        const base = terrainImages[replayTerrainName(tile.typeId, tile.isLake)];
+        const tileLayers = replayTileLayerNames(tile, h.saveMode),
+          base = terrainImages[tileLayers.terrain];
         if (base)
           drawLayers.terrain.ctx.drawImage(base, left, top, hexW, radius * 2);
         else {
@@ -2215,8 +2406,8 @@ function renderReplayTab(tab, d, box) {
         }
         drawLayers.terrain.ctx.restore();
         for (const [layer, name] of [
-          ["elevation", replayElevationName(tile.plotTypeId)],
-          ["features", replayFeatureName(tile.featureId)],
+          ["elevation", tileLayers.elevation],
+          ["features", tileLayers.feature],
         ]) {
           const image = terrainImages[name];
           if (!image) continue;
@@ -2343,14 +2534,6 @@ function renderReplayTab(tab, d, box) {
             cityCtx.drawImage(cityImage, cx - citySize / 2, cy - citySize / 2, citySize, citySize);
             cityCtx.restore();
           }
-          if (city.razingTurns > 0 && cityIcons.CITY_FIRING?.complete && cityIcons.CITY_FIRING.naturalWidth) {
-            const fireSize = Math.min(hexW * 0.56, radius * 1.05);
-            cityCtx.save();
-            traceReplayHex(cityCtx, cx, cy, radius);
-            cityCtx.clip();
-            cityCtx.drawImage(cityIcons.CITY_FIRING, cx - fireSize / 2, cy - fireSize / 2, fireSize, fireSize);
-            cityCtx.restore();
-          }
           if (city.name) {
             const majority = city.religionKnown
               ? city.religions?.find((religion) => religion.religionId === city.majorityReligionId)
@@ -2359,10 +2542,18 @@ function renderReplayTab(tab, d, box) {
                 ? cityIcons[`RELIGION_${city.majorityReligionId}`]
                 : null,
               capitalImage = city.isCapital && !isMinor ? cityIcons.CAPITAL : null,
-              connectedImage = city.connectedToCapitalThisTurn ? cityIcons.TRADE_ROUTE : null,
+              cityStatusImages = [
+                city.connectedToCapitalThisTurn ? cityIcons.TRADE_ROUTE : null,
+                city.razingTurns > 0 ? cityIcons.CITY_FIRING : null,
+                city.occupied ? cityIcons.ICON_OCCUPIED : null,
+                city.resistanceTurns > 0 ? cityIcons.ICON_RESISTANCE : null,
+                city.puppet ? cityIcons.ICON_PUPPET : null,
+              ].filter((image) => image?.complete && image.naturalWidth),
+              shieldImage = city.strength > 0 ? cityIcons.ICON_STRENGTH : null,
               religionSize = religionImage?.complete && religionImage.naturalWidth ? Math.max(9, Math.min(17, radius * 0.42)) : 0,
               capitalSize = capitalImage?.complete && capitalImage.naturalWidth ? Math.max(9, Math.min(15, radius * 0.38)) : 0,
-              connectedSize = connectedImage?.complete && connectedImage.naturalWidth ? Math.max(8, Math.min(12, radius * 0.3)) : 0,
+              statusIconSize = Math.max(7, Math.min(11, radius * 0.24)),
+              shieldSize = shieldImage?.complete && shieldImage.naturalWidth ? Math.max(8, Math.min(12, radius * 0.27)) : 0,
               population = String(city.population || 1),
               cityName = saveCityDisplayName(city.name);
             cityCtx.save();
@@ -2393,8 +2584,16 @@ function renderReplayTab(tab, d, box) {
               (religionSize ? gap + religionSize : 0);
             const bannerHeight = fontSize + pad * 1.1,
               left = cx - bannerWidth / 2,
-              top = cy - radius * 1.08,
+              top = cy - radius * 1.08 + (shieldSize ? shieldSize + 2 : 0),
               color = player?.secondaryColor || player?.color || "#405b78";
+            cityLabelHits.push({
+              left,
+              right: left + bannerWidth,
+              bottom: canvasHeight - top - bannerHeight,
+              top: canvasHeight - top,
+              tileIndex: city.y * r.mapWidth + city.x,
+              city,
+            });
             cityCtx.beginPath();
             cityCtx.roundRect(left, top, bannerWidth, bannerHeight, Math.max(2, fontSize * 0.22));
             cityCtx.fillStyle = color;
@@ -2426,9 +2625,22 @@ function renderReplayTab(tab, d, box) {
             if (religionSize) {
               cityCtx.drawImage(religionImage, left + bannerWidth - pad - religionSize, centerY - religionSize / 2, religionSize, religionSize);
             }
-            if (connectedSize) {
-              cityCtx.drawImage(connectedImage, cx - connectedSize / 2, top - connectedSize * 1.05, connectedSize, connectedSize);
+            if (shieldSize) {
+              const shieldY = top - shieldSize - 2;
+              cityCtx.drawImage(shieldImage, cx - shieldSize / 2 - 5, shieldY, shieldSize, shieldSize);
+              cityCtx.font = `700 ${Math.max(7, statusIconSize * 0.86)}px system-ui, sans-serif`;
+              cityCtx.textAlign = "left";
+              cityCtx.textBaseline = "middle";
+              cityCtx.lineJoin = "round";
+              cityCtx.lineWidth = Math.max(1, statusIconSize * 0.12);
+              cityCtx.strokeStyle = "rgba(10, 16, 24, .95)";
+              cityCtx.strokeText(String(Math.floor(city.strength / 100)), cx + 2, shieldY + shieldSize / 2);
+              cityCtx.fillStyle = "#fff";
+              cityCtx.fillText(String(Math.floor(city.strength / 100)), cx + 2, shieldY + shieldSize / 2);
             }
+            let statusY = top + bannerHeight + 2;
+            cityCtx.textAlign = "center";
+            cityStatusImages.forEach((image, index) => cityCtx.drawImage(image, cx + (index - (cityStatusImages.length - 1) / 2) * (statusIconSize + 2) - statusIconSize / 2, statusY, statusIconSize, statusIconSize));
             cityCtx.restore();
           }
           if (isMinor && player?.allianceKnown && Number.isInteger(player.ally)) {
@@ -2458,11 +2670,13 @@ function renderReplayTab(tab, d, box) {
         target.restore();
       }
       committedStaticDrawGeneration = generation;
+      currentCityLabelHits = cityLabelHits;
       };
       drawBatch(0);
     };
     const terrainImages = loadReplayTerrainImages();
     const cityIcons = loadReplayCityIcons();
+    const tooltipYieldImages = loadReplayImages(replayYieldIcons, (name) => `assets/civ5-icons/${name}.png`);
     const civilizationIcons = loadReplayCivilizationIcons(mapPlayers), cityIconsReady = cityIcons.ready;
     cityIcons.ready = Promise.all([cityIconsReady, civilizationIcons.ready]).then(() => {
       for (const [key, image] of Object.entries(civilizationIcons))
@@ -2470,7 +2684,7 @@ function renderReplayTab(tab, d, box) {
     });
     const tileIcons = h.saveMode ? loadReplayTileIcons(r.tiles, radius) : {};
     drawStaticLayers();
-    Promise.all([terrainImages.ready, cityIcons.ready, tileIcons.ready]).then(() => {
+    Promise.all([terrainImages.ready, cityIcons.ready, tileIcons.ready, tooltipYieldImages.ready]).then(() => {
       if (box.contains(world)) drawStaticLayers();
     });
     const drawVisibility = () => {
@@ -2564,9 +2778,8 @@ function renderReplayTab(tab, d, box) {
             : player.color;
         ctx.strokeStyle = borderColor;
         ctx.lineWidth = 1.5;
-        for (const [neighborX, neighborY, side] of neighbors) {
-          const neighborOwner = owners.get(`${neighborX},${neighborY}`);
-          if (neighborOwner === owner) continue;
+        const boundarySides = replayTerritoryBoundarySides(owner, neighbors.map(([neighborX, neighborY, side]) => [side, owners.get(`${neighborX},${neighborY}`)]));
+        for (const [side, neighborOwner] of boundarySides) {
           if (neighborOwner) {
             ctx.save();
             traceReplayHex(ctx, cx, cy, radius);
@@ -2740,14 +2953,14 @@ function renderReplayTab(tab, d, box) {
           tile.revealedImprovement?.some((hash) => hash && hash !== tile.improvementHash) ? `Previously seen improvements: ${[...new Set(tile.revealedImprovement.filter((hash) => hash && hash !== tile.improvementHash).map((hash) => saveImprovementName(hash)?.replaceAll("_", " ") || "unknown improvement"))].join(", ")}` : "",
           tile.revealedRoute?.some((value) => value >= 0) ? `Previously seen routes: ${[...new Set(tile.revealedRoute.filter((value) => value >= 0).map((value) => value === 0 ? "road" : value === 1 ? "railroad" : "other route"))].join(", ")}` : "",
           archaeology,
-          tile.yields?.some(Boolean) ? {html: `<span class="tile-yield-list" aria-label="Tile yields">${tile.yields.map((value, i) => value ? `<span class="tile-yield" title="${replayYieldNames[i]} ${value}"><img src="assets/civ5-icons/${replayYieldIcons[i]}.png" alt="">${value}</span>` : "").filter(Boolean).join("")}</span>`} : "",
+          tile.yields?.some(Boolean) ? {html: `<span class="tile-yield-list">${tile.yields.map((value, i) => {
+            if (!value) return "";
+            const icon = replayImageDataUrl(`assets/civ5-icons/${replayYieldIcons[i]}.png`);
+            return `<span class="tile-yield" title="${replayYieldNames[i]} ${value}">${icon ? `<img src="${icon}" alt="">` : ""}${value}</span>`;
+          }).filter(Boolean).join("")}</span>`} : "",
           !h.saveMode && city?.eventText ? `Event: ${city.eventText}` : "",
-        ],
-        viewportRect = viewport.getBoundingClientRect();
-      tooltip.innerHTML = details.filter(Boolean).map((detail, index) => `<div class="tile-tooltip-row${index === 0 ? " tile-tooltip-title" : ""}">${typeof detail === "string" ? esc(detail) : detail.html}</div>`).join("");
-      tooltip.hidden = false;
-      tooltip.style.left = `${Math.max(8, Math.min(event.clientX - viewportRect.left + 14, viewport.clientWidth - tooltip.offsetWidth - 8))}px`;
-      tooltip.style.top = `${Math.max(8, Math.min(event.clientY - viewportRect.top + 14, viewport.clientHeight - tooltip.offsetHeight - 8))}px`;
+        ];
+      renderReplayTileTooltip(tooltip, event, viewport, details);
     });
     viewport.addEventListener("click", (event) => {
       if (!tileClickStart || Math.hypot(event.clientX - tileClickStart.x, event.clientY - tileClickStart.y) > 5 || event.target.closest(".map-zoom-controls")) {
@@ -2758,13 +2971,14 @@ function renderReplayTab(tab, d, box) {
       const rect = world.getBoundingClientRect(),
         px = ((event.clientX - rect.left) * canvasWidth) / rect.width,
         py = canvasHeight - ((event.clientY - rect.top) * canvasHeight) / rect.height,
-        index = locateReplayTile(px, py, r.mapWidth, r.mapHeight, radius, hexW),
+        labelHit = h.saveMode ? currentCityLabelHits.find((hit) => px >= hit.left && px <= hit.right && py >= hit.bottom && py <= hit.top) : null,
+        index = labelHit?.tileIndex ?? locateReplayTile(px, py, r.mapWidth, r.mapHeight, radius, hexW),
         tile = index < 0 ? null : r.tiles[index];
       if (!tile) return;
       const x = index % r.mapWidth,
         y = Math.floor(index / r.mapWidth),
         owner = currentOwners.get(`${x},${y}`),
-        city = currentCities.get(`${x},${y}`),
+        city = labelHit?.city || currentCities.get(`${x},${y}`),
         label = (key) => key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/^./, (letter) => letter.toUpperCase()),
         format = (value) => {
           if (value === null || value === undefined || value === "") return "—";
@@ -2809,6 +3023,102 @@ function renderReplayTab(tab, d, box) {
           ...Object.entries(tile).filter(([key]) => !["x", "y", "typeId", "plotTypeId", "landmassId", "isLake", "featureId", "featureHash", "featureName", "resourceHash", "resourceAmount", "improvementHash", "improvementName", "improvementPillaged", "routeId", "routePillaged", "owner", "plotCity", "city", "yields", "units", "dataUnavailable"].includes(key)).map(([key, value]) => [label(key), format(value)]),
           ...(tile.dataUnavailable ? [["Decode status", "Tile fields were not decoded; map placeholder shown"]] : []),
         ];
+      if (h.saveMode && city?.name) {
+        const cityContent = cityDialog.querySelector(".city-details-content");
+        const cityNavigation = r.cities.filter((item) => item.owner === city.owner && !item.puppet).sort((a, b) => a.id - b.id),
+          renderCity = (targetCity) => {
+        cityDialog.querySelector("header h2").textContent = saveCityDisplayName(targetCity.name);
+        const currentIndex = cityNavigation.findIndex((item) => item.id === targetCity.id),
+          cityContentMarkup = renderSaveCityScreen(targetCity, r, mapPlayers, r.religions || [], h.endTurn, h.speed, h.startingEra, cityNavigation);
+        cityContent.innerHTML = cityContentMarkup;
+        const cityMapElement = cityContent.querySelector(".city-world-map"), cityTooltip = document.createElement("div");
+        cityTooltip.className = "map-tile-tooltip";
+        cityTooltip.hidden = true;
+        cityMapElement.append(cityTooltip);
+        cityMapElement.onpointermove = (hoverEvent) => {
+          const plot = hoverEvent.target.closest(".city-work-plot"), tileIndex = Number(plot?.dataset.tileIndex),
+            tile = Number.isInteger(tileIndex) && tileIndex >= 0 ? r.tiles[tileIndex] : null;
+          if (!tile) { cityTooltip.hidden = true; return; }
+          const x = tileIndex % r.mapWidth, y = Math.floor(tileIndex / r.mapWidth),
+            ownerName = tile.owner >= 0 ? civilizationDisplayName(playerForMapOwner(tile.owner), tile.owner) : "Unclaimed",
+            feature = tile.featureName?.replaceAll("_", " ") || (tile.featureHash ? `Unknown feature · ${tile.featureHash.toString(16).padStart(8, "0")}` : replayFeatureLabel(tile.featureId)),
+            details = [
+              `Tile ${x + 1}, ${y + 1}`,
+              replayTerrainLabel(tile.typeId, tile.isLake),
+              replayElevationLabel(tile.plotTypeId),
+              feature,
+              tile.resourceHash ? `${saveResourceName(tile.resourceHash)}${tile.resourceAmount > 1 ? ` · ${tile.resourceAmount}` : ""}` : "",
+              tile.improvementHash ? `${tile.improvementName?.replaceAll("_", " ") || `Unknown improvement ${tile.improvementHash.toString(16).padStart(8, "0")}`}${tile.improvementPillaged ? " · pillaged" : ""}` : "",
+              tile.routeId === 0 ? `Road${tile.routePillaged ? " · pillaged" : ""}` : tile.routeId === 1 ? `Railroad${tile.routePillaged ? " · pillaged" : ""}` : "",
+              replayRiverLabel(tile.riverMask), ownerName,
+              tile.units?.length ? `Units: ${tile.units.map((unit) => unitDisplayName(unit, (slot) => civilizationDisplayName(playerForMapOwner(slot), slot))).join(", ")}` : "",
+              tile.city ? `${saveCityDisplayName(tile.city.name)} · ${tile.city.population} population` : "",
+              ...(tile.city?.religionKnown ? saveCityReligionDetails(tile.city, r.religions) : []),
+              tile.yields?.some(Boolean) ? {html: `<span class="tile-yield-list">${tile.yields.map((value, i) => value ? `<span class="tile-yield">${replayImageDataUrl(`assets/civ5-icons/${replayYieldIcons[i]}.png`) ? `<img src="${replayImageDataUrl(`assets/civ5-icons/${replayYieldIcons[i]}.png`)}" alt="">` : ""}${value}</span>` : "").join("")}</span>`} : "",
+            ];
+          renderReplayTileTooltip(cityTooltip, hoverEvent, cityMapElement, details);
+        };
+        cityMapElement.onpointerleave = () => { cityTooltip.hidden = true; };
+        const unownedOpacity = cityContent.querySelector(".city-unowned-opacity-input"),
+          unownedOutput = cityContent.querySelector(".city-unowned-opacity output"),
+          cityScreen = cityContent.querySelector(".city-screen");
+        unownedOpacity?.addEventListener("input", () => {
+          const value = Number(unownedOpacity.value);
+          cityScreen.style.setProperty("--unowned-alpha", String(value / 100));
+          unownedOutput.textContent = `${value}%`;
+          try { localStorage.setItem("civ5CityUnownedOpacity", String(value)); } catch {}
+        });
+        const greatPeople = (targetCity.citizens?.greatPersonProgress || []).flatMap((entry) => {
+          const specialist = window.CIV5_SPECIALISTS?.[entry.hash];
+          if (!specialist?.greatPerson || !specialist.icon) return [];
+          const threshold = saveGreatPersonThreshold(h.players?.find((player) => player.slot === targetCity.owner), specialist, h.speed, h.startingEra),
+            progressTimes100 = Number(entry.progressTimes100) || 0;
+          return [{name: specialist.greatPerson, icon: specialist.icon, points: Math.floor(progressTimes100 / 100), threshold, percent: threshold ? Math.max(0, Math.min(100, progressTimes100 / (threshold * 100) * 100)) : 0}];
+        });
+        if (greatPeople.length) {
+          const panel = document.createElement("section");
+          panel.className = "city-game-panel city-great-people-panel";
+          panel.innerHTML = '<h3>Great People</h3><div class="city-great-person-list"></div>';
+          const list = panel.querySelector(".city-great-person-list");
+          for (const person of greatPeople) {
+            const card = document.createElement("article"), portrait = document.createElement("img"), details = document.createElement("div"), name = document.createElement("b"), progress = document.createElement("span"), fill = document.createElement("i"), points = document.createElement("small");
+            card.className = "city-great-person-card";
+            portrait.src = person.icon;
+            portrait.alt = "";
+            name.textContent = person.name;
+            progress.className = "city-production-progress city-great-person-progress";
+            fill.style.width = `${person.percent}%`;
+            progress.append(fill);
+            points.textContent = person.threshold ? `${person.points} / ${person.threshold} points` : `${person.points} points`;
+            details.append(name, progress, points);
+            card.append(portrait, details);
+            list.append(card);
+          }
+          cityContent.querySelector(".city-buildings-panel")?.before(panel);
+        }
+        cityContent.onclick = (navEvent) => {
+          if (navEvent.target.closest(".city-return-button")) { cityDialog.close(); return; }
+          const step = Number(navEvent.target.closest("[data-city-step]")?.dataset.cityStep);
+          if (!step || cityNavigation.length < 2) return;
+          const nextIndex = currentIndex < 0 ? (step > 0 ? 0 : cityNavigation.length - 1) : (currentIndex + step + cityNavigation.length) % cityNavigation.length,
+            nextCity = cityNavigation[nextIndex];
+          if (nextCity) renderCity(nextCity);
+        };
+        cityDialog.onkeydown = (keyEvent) => {
+          if (!cityDialog.open || !["ArrowLeft", "ArrowRight"].includes(keyEvent.key) || keyEvent.target.closest("input, select, textarea, [contenteditable='true']") || cityNavigation.length < 2) return;
+          keyEvent.preventDefault();
+          const step = keyEvent.key === "ArrowRight" ? 1 : -1,
+            nextIndex = currentIndex < 0 ? (step > 0 ? 0 : cityNavigation.length - 1) : (currentIndex + step + cityNavigation.length) % cityNavigation.length;
+          renderCity(cityNavigation[nextIndex]);
+        };
+        };
+        renderCity(city);
+        tooltip.hidden = true;
+        pageOverflowBeforeCityDialog = document.documentElement.style.overflow;
+        document.documentElement.style.overflow = "hidden";
+        cityDialog.showModal();
+        return;
+      }
       tileDialog.querySelector("#tileDetailsTitle").textContent = `Tile ${x + 1}, ${y + 1}`;
       tileDetails.innerHTML = `<dl>${fields.map(([key, value]) => `<div>${key ? `<dt>${esc(key)}</dt>` : ""}<dd>${esc(value)}</dd></div>`).join("")}</dl>`;
       tooltip.hidden = true;
@@ -3205,14 +3515,41 @@ function drawReplayRoutes(ctx, tiles, mapWidth, mapHeight, radius, hexW, canvasY
     }
   }
 }
+const replayImageCache = new Map();
+function replayImageRecord(source) {
+  const url = new URL(source, document.baseURI).href;
+  if (replayImageCache.has(url)) return replayImageCache.get(url);
+  const image = new Image();
+  let resolve;
+  const record = {image, dataUrl: null, ready: new Promise((done) => { resolve = done; })};
+  image.onload = () => resolve(image);
+  image.onerror = () => resolve(null);
+  replayImageCache.set(url, record);
+  image.src = url;
+  return record;
+}
+function replayImageDataUrl(source) {
+  const record = replayImageCache.get(new URL(source, document.baseURI).href);
+  if (!record?.image.complete || !record.image.naturalWidth) return "";
+  if (record.dataUrl) return record.dataUrl;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = record.image.naturalWidth;
+    canvas.height = record.image.naturalHeight;
+    canvas.getContext("2d").drawImage(record.image, 0, 0);
+    record.dataUrl = canvas.toDataURL("image/png");
+  } catch {
+    return "";
+  }
+  return record.dataUrl;
+}
 function loadReplayImages(names, sourceFor, keyFor = (name) => name) {
   const images = {};
-  images.ready = Promise.all([...names].map((name) => new Promise((resolve) => {
-    const image = new Image();
-    image.onload = () => { images[keyFor(name)] = image; resolve(); };
-    image.onerror = resolve;
-    image.src = sourceFor(name);
-  })));
+  images.ready = Promise.all([...names].map(async (name) => {
+    const record = replayImageRecord(sourceFor(name)),
+      image = await record.ready;
+    if (image) images[keyFor(name)] = image;
+  }));
   return images;
 }
 function loadReplayTerrainImages() {
@@ -3221,7 +3558,7 @@ function loadReplayTerrainImages() {
 }
 function loadReplayCityIcons() {
   const religionEntries = Object.entries(window.CIV5_RELIGIONS || {}).filter(([id, religion]) => Number(id) > 0 && religion.name),
-    names = ["CIV_CITY_ICON", "CIV_CS_ICON", "CITY_FIRING", "CAPITAL", "TRADE_ROUTE", "Cultured", "Maritime", "Mercantile", "Militaristic", "Religious", ...religionEntries.map(([id]) => `RELIGION_${id}`)];
+    names = ["CIV_CITY_ICON", "CIV_CS_ICON", "CITY_FIRING", "CAPITAL", "TRADE_ROUTE", "ICON_OCCUPIED", "ICON_RESISTANCE", "ICON_PUPPET", "ICON_STRENGTH", "Cultured", "Maritime", "Mercantile", "Militaristic", "Religious", ...religionEntries.map(([id]) => `RELIGION_${id}`)];
   return loadReplayImages(
     names,
     (name) => {
@@ -3232,17 +3569,17 @@ function loadReplayCityIcons() {
     (name) => name === "CIV_CS_ICON" ? name : name.toUpperCase(),
   );
 }
+function civilizationIconSlug(civilization) {
+  const raw = (civilization || "").replace(/^CIVILIZATION_/, "").toLowerCase();
+  const aliases = {the_maya: "maya", the_huns: "huns", the_ottomans: "ottoman", mongolia: "mongol"};
+  return aliases[raw] || raw;
+}
 function loadReplayCivilizationIcons(players) {
-  const slugFor = (civilization) => {
-    const raw = (civilization || "").replace(/^CIVILIZATION_/, "").toLowerCase();
-    const aliases = {the_maya: "maya", the_huns: "huns", the_ottomans: "ottoman", mongolia: "mongol"};
-    return aliases[raw] || raw;
-  };
   const entries = [...new Map(players
     .filter((player) => player.civilization && player.civilization !== "CIVILIZATION_MINOR")
-    .map((player) => [player.civilization, slugFor(player.civilization)])).entries()];
+    .map((player) => [player.civilization, civilizationIconSlug(player.civilization)])).entries()];
   return loadReplayImages(entries.map(([civilization]) => civilization),
-    (civilization) => `assets/civ-icons/${slugFor(civilization)}.png`,
+    (civilization) => `assets/civ-icons/${civilizationIconSlug(civilization)}.png`,
     (civilization) => `CIVICON_${civilization}`);
 }
 function loadReplayTileIcons(tiles, radius) {
@@ -3321,6 +3658,13 @@ function replayTerrainName(id, isLake = false) {
   return ["GRASSLAND", "PLAINS", "DESERT", "TUNDRA", "SNOW", "COAST", "OCEAN"][
     id
   ];
+}
+function replayTileLayerNames(tile, saveMode = true) {
+  return {
+    terrain: replayTerrainName(tile.typeId, tile.isLake),
+    elevation: replayElevationName(tile.plotTypeId),
+    feature: saveMode ? tile.featureName || "" : replayFeatureName(tile.featureId),
+  };
 }
 function replayElevationName(id) {
   return ["MOUNTAIN", "HILLS"][id];

@@ -243,6 +243,12 @@ async function parseSave(bytes, filename, {recoverMap = true, onProgress, onSect
     reportProgress(onProgress, "Matching cities", 76);
     const cities = await extractSerializedCities(payload, saveMap.mapWidth, saveMap.mapHeight, turn, players);
     const playerState = extractCurrentPlayerState(payload, saveMap.plotEndOffset, saveMap.tiles, cities, players, turn);
+    for (const player of players) {
+      player.greatPersonCounts = playerState.greatPersonCounts.get(player.slot) || null;
+      player.yieldData = playerState.yieldData.get(player.slot) || null;
+      player.plotCultureCostModifier = playerState.plotCultureModifiers.get(player.slot)?.plotCultureCostModifier ?? null;
+      player.plotCultureExponentModifier = playerState.plotCultureModifiers.get(player.slot)?.plotCultureExponentModifier ?? null;
+    }
     saveMap.capitalsKnown = playerState.capitalsKnown;
     for (const city of cities) city.isCapital = playerState.capitalIds.get(`${city.owner}:${city.id}`) ?? null;
     for (const player of players) if (player.civilization === "CIVILIZATION_MINOR" || player.civilization.startsWith("MINOR_CIV_")) {
@@ -268,11 +274,15 @@ async function parseSave(bytes, filename, {recoverMap = true, onProgress, onSect
   reportProgress(onProgress, "Finishing save data", 91);
   const metadata = await extractPayloadTextMetadata(payload, onProgress);
   const {cityStates} = metadata;
-  let minorSlot = 0;
+  const cityStateByOwner = new Map((saveMap?.cities || []).flatMap((city) =>
+    city.name.startsWith("TXT_KEY_CITYSTATE_")
+      ? [[city.owner, city.name.slice("TXT_KEY_CITYSTATE_".length)]]
+      : [],
+  ));
   for (const player of players) {
     if (player.civilization === "CIVILIZATION_MINOR" || player.civilization.startsWith("MINOR_CIV_")) {
-      const cityState = cityStates?.[minorSlot++];
-      if (cityState) player.displayCiv = cityState.replace(/^CITYSTATE_/, "").replace(/_CITY$/, "");
+      const cityState = cityStateByOwner.get(player.slot);
+      if (cityState) player.displayCiv = cityState;
     }
   }
   const playedSeconds =
@@ -407,6 +417,7 @@ async function extractSerializedCities(payload, mapWidth, mapHeight, turn, playe
     decoder = new TextDecoder("utf-8"),
     validOwners = new Set(players.map((player) => player.slot).concat(63)),
     cities = new Map(),
+    cityRecords = [],
     scalarFields = `id x y rallyX rallyY founded acquired population highestPopulation greatPeople baseGreatPeopleRate greatPeopleRateModifier cultureStored cultureLevel cultureBuildings culturePolicies cultureSpecialists cultureReligion faithBuildings faithPolicies faithReligion cultureRateModifier worldWonders teamWonders nationalWonders wonderProductionModifier capturePlunderModifier plotCultureCostModifier plotBuyCostModifier maintenance healRate espionageModifier noOccupiedUnhappiness food foodKept maxFoodKept overflowProduction featureProduction militaryProductionModifier spaceProductionModifier freeExperience currentAirlift maxAirUnits airModifier nukeModifier tradeRouteTarget tradeRouteRecipient cultureTimer citySizeBoost specialistFreeExperience strength damage threat garrisoned`.split(" "),
     vectorFields = `seaPlot riverPlot lakePlot seaResource terrain buildings specialists misc religion yieldPerPop yieldPerReligion yieldModifier powerYieldModifier resourceYieldModifier extraSpecialist productionToYield domainFreeExperience domainProductionModifier`.split(" ");
   const int32 = (offset) => view.getInt32(offset, true),
@@ -423,21 +434,24 @@ async function extractSerializedCities(payload, mapWidth, mapHeight, turn, playe
       for (const field of scalarFields) { scalars[field] = int32(at); at += 4; }
       if (scalars.id !== id || scalars.x !== x || scalars.y !== y || scalars.population < 1 || scalars.population > 10000 || scalars.founded < 0 || scalars.founded > turn + 1) continue;
       at += 4; // hashed resource demanded
-      const razingTurns = int32(at + 5 * 4);
+      const resistanceTurns = int32(at + 4 * 4), razingTurns = int32(at + 5 * 4);
       for (let i = 0; i < 11; i++) at += 4; // remaining city counters and operation ID
       if (at + 26 > payload.length) continue;
       let valid = true;
       for (let i = 0; i < 10; i++) if (payload[at + i] > 1) valid = false;
       if (!valid) continue;
+      const cityFlags = Array.from(payload.subarray(at, at + 10));
       at += 10;
       const owner = int32(at); at += 16; // owner and three other player/religion enums
       if (!validOwners.has(owner)) continue;
+      const yieldSources = {};
       for (const field of vectorFields) {
         const count = int32(at); at += 4;
         if (count < 0 || count > 128 || at + count * 4 > payload.length) { valid = false; break; }
         if (field === "domainFreeExperience" || field === "domainProductionModifier") {
           if (count > 16) valid = false;
         } else if (count > 32) valid = false;
+        yieldSources[field] = Array.from({length: count}, (_, i) => int32(at + i * 4));
         at += count * 4;
       }
       if (!valid) continue;
@@ -456,14 +470,85 @@ async function extractSerializedCities(payload, mapWidth, mapHeight, turn, playe
       const nameEndOffset = at;
       const scriptLength = int32(at); at += 4;
       if (scriptLength < -1 || scriptLength > payload.length - at) continue;
-      const city = {owner, id, x, y, name, population: scalars.population, highestPopulation: scalars.highestPopulation, founded: scalars.founded, acquired: scalars.acquired, razingTurns, evidence: {offset: start, nameEndOffset}};
+      const scriptEnd = at + Math.max(0, scriptLength);
+      const city = {owner, id, x, y, name, population: scalars.population, highestPopulation: scalars.highestPopulation, founded: scalars.founded, acquired: scalars.acquired, razingTurns, resistanceTurns, strength: scalars.strength, food: scalars.food, foodKept: scalars.foodKept, maxFoodKept: scalars.maxFoodKept, cultureStored: scalars.cultureStored, cultureLevel: scalars.cultureLevel, cultureBuildings: scalars.cultureBuildings, culturePolicies: scalars.culturePolicies, cultureSpecialists: scalars.cultureSpecialists, cultureReligion: scalars.cultureReligion, cultureRateModifier: scalars.cultureRateModifier, plotCultureCostModifier: scalars.plotCultureCostModifier, cultureTimer: scalars.cultureTimer, overflowProduction: scalars.overflowProduction, damage: scalars.damage, occupied: Boolean(cityFlags[5]), puppet: Boolean(cityFlags[6]), yieldSources, evidence: {offset: start, nameEndOffset, scriptEnd}};
       const key = `${owner}:${id}`;
-      if (!cities.has(key)) cities.set(key, city);
+      if (!cities.has(key)) {
+        cities.set(key, city);
+        cityRecords.push({city, scriptEnd, start});
+      }
     } catch { /* most byte patterns are not city records */ }
+  }
+  const records = [...cityRecords].sort((a, b) => a.start - b.start);
+  for (let i = 0; i < records.length; i++) {
+    const {city, scriptEnd, start} = records[i],
+      end = Math.min(records[i + 1]?.start ?? payload.length, start + 220_000),
+      buildings = findSerializedCityBuildings(payload, view, scriptEnd, end);
+    if (buildings) {
+      city.buildings = buildings.items;
+      city.greatWorks = buildings.greatWorks;
+      city.greatWorkSlots = buildings.greatWorkSlots;
+      city.tourismLandmarkPercent = buildings.tourismLandmarkPercent;
+      city.greatWorksTourismModifier = buildings.greatWorksTourismModifier;
+    }
   }
   return [...cities.values()].sort((a, b) => a.owner - b.owner || a.id - b.id);
 }
 
+function findSerializedCityBuildings(bytes, view, start, end) {
+  const i32 = (at) => at + 4 <= bytes.length ? view.getInt32(at, true) : -1,
+    u32 = (at) => at + 4 <= bytes.length ? view.getUint32(at, true) : 0;
+  for (let pos = start; pos + 85 < end; pos++) {
+    if (u32(pos) !== 1) continue;
+    const totals = Array.from({length: 7}, (_, i) => i32(pos + 4 + i * 4)),
+      sold = bytes[pos + 32];
+    if (totals[0] < 0 || totals[0] > 10000 || totals.slice(1).some((value) => Math.abs(value) > 1000000) || sold > 1) continue;
+    let at = pos + 33, valid = true, arrays = [];
+    for (let array = 0; array < 6; array++) {
+      if (at + 4 > end) { valid = false; break; }
+      const count = u32(at); at += 4;
+      if (count < 1 || count > 512 || at + count * 4 > end) { valid = false; break; }
+      const entries = [];
+      for (let i = 0; i < count; i++) {
+        const hash = u32(at); at += 4;
+        if (hash) {
+          if (at + 4 > end) { valid = false; break; }
+          entries.push({hash, value: i32(at)});
+          at += 4;
+        } else entries.push({hash: 0, value: 0});
+      }
+      if (!valid) break;
+      arrays.push(entries);
+    }
+    if (!valid || arrays.length !== 6 || arrays.some((entries) => entries.length !== arrays[0].length)) continue;
+    const hashes = arrays[0].map((entry) => entry.hash);
+    if (arrays.slice(1).some((entries) => entries.some((entry, i) => entry.hash !== hashes[i]))) continue;
+    const items = [];
+    for (let i = 0; i < hashes.length; i++) {
+      const real = arrays[4][i].value, free = arrays[5][i].value,
+        production = arrays[0][i].value;
+      if (real > 0 || free > 0 || production > 0)
+        items.push({hash: hashes[i], real: Math.max(0, real), free: Math.max(0, free), production: Math.max(0, production), productionTime: arrays[1][i].value, originalOwner: arrays[2][i].value, originalTime: arrays[3][i].value});
+    }
+    if (totals[0] > 10000) continue;
+    let greatWorks = null, greatWorkSlots = null;
+    const yieldChangeCount = i32(at);
+    if (yieldChangeCount >= 0 && yieldChangeCount <= 512 && at + 4 + yieldChangeCount * 12 + 4 <= end) {
+      at += 4 + yieldChangeCount * 12;
+      const workCount = i32(at);
+      if (workCount >= 0 && workCount <= 512 && at + 4 + workCount * 12 <= end) {
+        greatWorks = 0;
+        greatWorkSlots = [];
+        for (let i = 0; i < workCount; i++) {
+          const entry = {buildingClass: i32(at + 4 + i * 12), slot: i32(at + 8 + i * 12), work: i32(at + 12 + i * 12)};
+          if (entry.work >= 0) { greatWorks++; greatWorkSlots.push(entry); }
+        }
+      }
+    }
+    return {items, greatWorks, greatWorkSlots, tourismLandmarkPercent: totals[5], greatWorksTourismModifier: totals[6], end: at};
+  }
+  return null;
+}
 
 async function parseSerializedMap(payload, {recoverMap = true, onProgress, onSection} = {}) {
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -839,8 +924,8 @@ function extractCurrentPlayerState(payload, mapEnd, tiles, cities, players, turn
     if (valid) anchors.push({id: owner, offset: identity, endOffset: at});
     pos += valid ? at - pos - 1 : 0;
   }
-  const capitalIds = new Map(), alliances = new Map();
-  if (anchors.length !== 64 || anchors.some((anchor, i) => anchor.id !== i)) return {capitalIds, capitalsKnown: false, alliances, anchorCount: anchors.length};
+  const capitalIds = new Map(), alliances = new Map(), greatPersonCounts = new Map(), yieldData = new Map(), plotCultureModifiers = new Map();
+  if (anchors.length !== 64 || anchors.some((anchor, i) => anchor.id !== i)) return {capitalIds, capitalsKnown: false, alliances, greatPersonCounts, yieldData, plotCultureModifiers, anchorCount: anchors.length};
   const ownedCities = new Map();
   for (const city of cities) { const arr = ownedCities.get(city.owner) || []; arr.push(city); ownedCities.set(city.owner, arr); }
   const active = new Set(players.map((player) => player.slot));
@@ -848,10 +933,26 @@ function extractCurrentPlayerState(payload, mapEnd, tiles, cities, players, turn
   for (const player of players) {
     const identity = anchors[player.slot].offset, prefix = identity - 840;
     if (prefix < mapEnd || readU(prefix) !== 16) continue;
+    const nextPrefix = anchors[player.slot + 1] ? anchors[player.slot + 1].offset - 840 : payload.length,
+      firstCity = cities.filter((city) => city.owner === player.slot).reduce((min, city) => Math.min(min, city.evidence.offset), nextPrefix),
+      playerEnd = Math.min(nextPrefix, firstCity);
+    for (let at = prefix; at + 284 <= playerEnd; at++) {
+      if (Array.from({length: 10}, (_, index) => readU(at + index * 28)).some((length) => length !== 6) || readU(at + 280) !== 64) continue;
+      const arrays = Array.from({length: 10}, (_, index) => Array.from({length: 6}, (__, yieldId) => readI(at + index * 28 + 4 + yieldId * 4)));
+      if (arrays.flat().some((value) => value < -500 || value > 10000)) continue;
+      yieldData.set(player.slot, {city: arrays[0], capital: arrays[2], rate: arrays[5], capitalRate: arrays[6]});
+      break;
+    }
+    const counts = {greatPeople: readI(prefix + 208), writers: readI(prefix + 220), artists: readI(prefix + 224), musicians: readI(prefix + 228)};
+    if (Object.values(counts).every((value) => value >= 0 && value <= 1000)) greatPersonCounts.set(player.slot, counts);
     const population = readI(prefix + 12), land = readI(prefix + 16), owned = ownedCities.get(player.slot) || [];
     const actualPopulation = owned.reduce((sum, city) => sum + (city.population || 0), 0);
     const actualLand = tiles.filter((tile) => tile.owner === player.slot && tile.plotTypeId !== 3).length;
     if (population !== actualPopulation || land !== actualLand) continue;
+    // BNW player serialization stores these modifiers after the plot gold cost field.
+    const plotCultureCostModifier = readI(prefix + 700), plotCultureExponentModifier = readI(prefix + 704);
+    if (plotCultureCostModifier >= -100 && plotCultureCostModifier <= 100 && plotCultureExponentModifier >= -100 && plotCultureExponentModifier <= 100)
+      plotCultureModifiers.set(player.slot, {plotCultureCostModifier, plotCultureExponentModifier});
     // BNW stores capital ID at identity 240
     const reference = identity - 240, localId = readI(reference);
     if (reference < mapEnd || localId < -1 || !owned.length) continue;
@@ -883,7 +984,7 @@ function extractCurrentPlayerState(payload, mapEnd, tiles, cities, players, turn
     if (found.length === 1) alliances.set(player.slot, found[0]);
   }
   const expectedCapitalOwners = players.filter((player) => !["CIVILIZATION_MINOR", "CIVILIZATION_BARBARIAN"].includes(player.civilization) && !player.civilization.startsWith("MINOR_CIV_") && (ownedCities.get(player.slot)?.length || 0) > 0);
-  return {capitalIds, capitalsKnown: expectedCapitalOwners.every((player) => capitalOwners.has(player.slot)), alliances, anchorCount: anchors.length};
+  return {capitalIds, capitalsKnown: expectedCapitalOwners.every((player) => capitalOwners.has(player.slot)), alliances, greatPersonCounts, yieldData, plotCultureModifiers, anchorCount: anchors.length};
 }
 
 function validateMinorAI(bytes, start, limit, turn) {

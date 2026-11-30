@@ -38,40 +38,71 @@ function versionOne(reader) {
   if (reader.unpack("I") !== 1) fail("unsupported city-tail subobject version");
 }
 function hashedArray(reader, size, limit = 4096) {
-  const count = reader.count(limit), hashes = [];
+  const count = reader.count(limit), entries = [];
   for (let i = 0; i < count; i++) {
     const hash = reader.unpack("I");
-    hashes.push(hash);
+    let value = null;
     if (hash !== 0) {
-      if (size === 1) boolean(reader);
+      if (size === 1) value = boolean(reader);
+      else if (size === 4) value = reader.unpack("i");
       else reader.take(size);
     }
+    entries.push({hash, value});
   }
-  return hashes;
+  return entries;
 }
 function sameHashes(a, b) {
-  if (a.length !== b.length || a.some((hash, i) => hash !== b[i]))
+  if (a.length !== b.length || a.some((entry, i) => entry.hash !== b[i].hash))
     fail("city-tail paired hash arrays disagree");
 }
 function citizens(reader, population) {
   versionOne(reader);
-  boolean(reader);
-  boolean(reader);
-  const assignments = [reader.unpack("i"), reader.unpack("i"), reader.unpack("i")];
-  if (assignments.some((value) => value < 0 || value > population))
+  const automated = boolean(reader), noAutoAssignSpecialists = boolean(reader);
+  reader.unpack("i"); // Unassigned citizens are not part of the city screen data.
+  const workingCount = reader.unpack("i"), forcedCount = reader.unpack("i");
+  if ([workingCount, forcedCount].some((value) => value < 0 || value > population))
     fail("invalid citizen assignment count");
   const focus = reader.unpack("i");
   if (focus < -1 || focus > 32) fail("invalid citizen focus");
-  boolean(reader);
-  for (let i = 0; i < 74; i++) boolean(reader);
+  const avoidGrowth = boolean(reader);
+  const plotAssignments = Array.from({length: 74}, () => boolean(reader)),
+    workingPlots = plotAssignments.slice(0, 37).flatMap((worked, index) => worked ? [index] : []),
+    forcedWorkingPlots = plotAssignments.slice(37).flatMap((forced, index) => forced ? [index] : []);
   const defaults = [reader.unpack("i"), reader.unpack("i")];
   if (defaults.some((value) => value < 0 || value > population))
     fail("invalid default specialist count");
-  const specialists = hashedArray(reader, 4, 128);
+  const specialists = hashedArray(reader, 4, 128),
+    specialistProgress = hashedArray(reader, 4, 128);
+  sameHashes(specialists, specialistProgress);
+  const buildings = hashedArray(reader, 4), forcedBuildings = hashedArray(reader, 4);
+  sameHashes(buildings, forcedBuildings);
   sameHashes(specialists, hashedArray(reader, 4, 128));
-  const buildings = hashedArray(reader, 4);
-  sameHashes(buildings, hashedArray(reader, 4));
-  sameHashes(specialists, hashedArray(reader, 4, 128));
+  const specialistTotal = specialists.reduce((sum, entry) => sum + Math.max(0, entry.value || 0), 0),
+    buildingSpecialistTotal = buildings.reduce((sum, entry) => sum + Math.max(0, entry.value || 0), 0);
+  if (workingCount + specialistTotal > population ||
+      buildingSpecialistTotal + defaults[0] !== specialistTotal || defaults[1] > defaults[0] ||
+      buildings.some((entry, index) => (forcedBuildings[index].value || 0) > (entry.value || 0)))
+    fail("city citizen and specialist counts disagree");
+  return {
+    automated,
+    noAutoAssignSpecialists,
+    workingCount,
+    forcedCount,
+    defaultSpecialists: defaults[0],
+    forcedDefaultSpecialists: defaults[1],
+    focus,
+    avoidGrowth,
+    workingPlots,
+    forcedWorkingPlots,
+    specialists: specialists.filter((entry) => entry.hash && entry.value > 0)
+      .map(({hash, value}) => ({hash, count: value})),
+    greatPersonProgress: specialistProgress.filter((entry) => entry.hash && entry.value > 0)
+      .map(({hash, value}) => ({hash, progressTimes100: value})),
+    buildingSpecialists: buildings.flatMap(({hash, value}, index) => hash && value > 0 ? [{
+      hash,
+      count: value,
+    }] : []),
+  };
 }
 function readReligionBlock(data, offset, population) {
   const reader = new Reader(data, offset), version = reader.unpack("I");
@@ -174,7 +205,7 @@ function locateCityReligion(data, city, limit, yields) {
           const processes = tail.count(128);
           if (!processes) continue;
           tail.take(processes * 8);
-          citizens(tail, city.population);
+          const citizenData = citizens(tail, city.population);
           const decoded = readReligionBlock(data, tail.pos, city.population);
           if (decoded.religions.length &&
               decoded.religions.reduce((sum, religion) => sum + religion.followers, 0) !== city.population)
@@ -182,7 +213,7 @@ function locateCityReligion(data, city, limit, yields) {
           tail.pos = decoded.endOffset;
           followingObjects(tail, yields);
           if (tail.pos <= upper)
-            matches.push({ ...decoded, connectedToCapitalLastTurn, connectedToCapitalThisTurn, projectCount, nameAnchor: anchor });
+            matches.push({ ...decoded, citizens: citizenData, connectedToCapitalLastTurn, connectedToCapitalThisTurn, projectCount, nameAnchor: anchor });
         } catch (error) { if (!(error instanceof ParseError)) throw error; }
       }
     } catch (error) { if (!(error instanceof ParseError)) throw error; }
@@ -228,6 +259,9 @@ export function extractCityReligions(data, cities) {
     city.majorityReligionId = result?.majorityReligionId ?? null;
     city.connectedToCapitalLastTurn = result?.connectedToCapitalLastTurn ?? null;
     city.connectedToCapitalThisTurn = result?.connectedToCapitalThisTurn ?? null;
+    city.citizens = result?.citizens ?? null;
+    city.workingPlots = result?.citizens?.workingPlots ?? null;
+    city.forcedWorkingPlots = result?.citizens?.forcedWorkingPlots ?? null;
   }
   return { known: decoded.size, total: cities.length };
 }
