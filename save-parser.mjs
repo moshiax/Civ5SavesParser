@@ -1,4 +1,5 @@
 import {CIV5_UNIT_TYPES} from "./assets/civ5-unit-types.js";
+import {CIV5_BUILDINGS} from "./assets/civ5-buildings.js";
 import {extractCityReligions, extractReligionCatalog} from "./city-religion.mjs";
 
 function yieldToBrowser() {
@@ -369,7 +370,7 @@ async function scanSerializedUnitArrays(payload) {
       if (firstActiveSlot === undefined) continue;
       const nearbyTypeHashes = [];
       for (let scan = countAt + 4; scan + 4 <= Math.min(payload.length, countAt + 4096); scan++) {
-        const type = CIV5_UNIT_TYPES[view.getUint32(scan, true)];
+        const type = CIV5_UNIT_TYPES[view.getUint32(scan, true)]?.type;
         if (type) nearbyTypeHashes.push({offset: scan - countAt - 4, type});
       }
       candidates.push({offset: at, recordStart: countAt + 4, slots, last, freeHead, freeCount, currentID, count, firstVersion, firstWords, firstActiveSlot, idMatchesGeneration: firstWords[1] === currentID + firstActiveSlot, nearbyTypeHashes: nearbyTypeHashes.slice(0, 12)});
@@ -404,7 +405,7 @@ async function extractSerializedUnits(payload, tiles) {
     const searchEnd = Math.min(payload.length, recordStarts[i + 1]?.offset || record.offset + 8192);
     let match = null;
     for (let at = record.offset + 28; at + 4 <= searchEnd; at++) {
-      const hash = uint32(at), type = types[hash];
+      const hash = uint32(at), type = types[hash]?.type;
       if (type) { match = {type, typeHash: hash, typeHashOffset: at}; break; }
     }
     if (match) recordsById.set(key, {...record, ...match});
@@ -490,6 +491,7 @@ async function extractSerializedCities(payload, mapWidth, mapHeight, turn, playe
       city.greatWorkSlots = buildings.greatWorkSlots;
       city.tourismLandmarkPercent = buildings.tourismLandmarkPercent;
       city.greatWorksTourismModifier = buildings.greatWorksTourismModifier;
+      city.productionQueue = readCityProductionQueue(payload, view, buildings.end, end, buildings.projectProduction);
     }
   }
   return [...cities.values()].sort((a, b) => a.owner - b.owner || a.id - b.id);
@@ -531,6 +533,14 @@ function findSerializedCityBuildings(bytes, view, start, end) {
         items.push({hash: hashes[i], real: Math.max(0, real), free: Math.max(0, free), production: Math.max(0, production), productionTime: arrays[1][i].value, originalOwner: arrays[2][i].value, originalTime: arrays[3][i].value});
     }
     if (totals[0] > 10000) continue;
+    let projectProduction = null;
+    for (let count = 1; count <= 16; count++) {
+      const vectorStart = pos - 4 - count * 4;
+      if (vectorStart >= start && i32(vectorStart) === count) {
+        projectProduction = Array.from({length: count}, (_, i) => i32(vectorStart + 4 + i * 4));
+        break;
+      }
+    }
     let greatWorks = null, greatWorkSlots = null;
     const yieldChangeCount = i32(at);
     if (yieldChangeCount >= 0 && yieldChangeCount <= 512 && at + 4 + yieldChangeCount * 12 + 4 <= end) {
@@ -543,11 +553,52 @@ function findSerializedCityBuildings(bytes, view, start, end) {
           const entry = {buildingClass: i32(at + 4 + i * 12), slot: i32(at + 8 + i * 12), work: i32(at + 12 + i * 12)};
           if (entry.work >= 0) { greatWorks++; greatWorkSlots.push(entry); }
         }
+        at += 4 + workCount * 12;
       }
     }
-    return {items, greatWorks, greatWorkSlots, tourismLandmarkPercent: totals[5], greatWorksTourismModifier: totals[6], end: at};
+    return {items, greatWorks, greatWorkSlots, projectProduction, tourismLandmarkPercent: totals[5], greatWorksTourismModifier: totals[6], end: at};
   }
   return null;
+}
+
+function readCityProductionQueue(bytes, view, start, end, projectProduction = null) {
+  const i32 = (at) => at + 4 <= end ? view.getInt32(at, true) : -1,
+    u32 = (at) => at + 4 <= end ? view.getUint32(at, true) : 0;
+  let at = start;
+  const readHashedArray = (limit) => {
+    const count = u32(at); at += 4;
+    if (count > limit) return null;
+    const entries = new Map();
+    for (let i = 0; i < count; i++) {
+      const hash = u32(at); at += 4;
+      if (hash) { if (at + 4 > end) return null; entries.set(hash, i32(at)); at += 4; }
+    }
+    return at <= end ? entries : null;
+  },
+    skipVector = (limit) => {
+      const count = i32(at); at += 4;
+      if (count < 0 || count > limit || at + count * 4 > end) return false;
+      at += count * 4;
+      return true;
+    };
+  const unitProduction = readHashedArray(512);
+  if (!unitProduction || !readHashedArray(512)) return null;
+  for (let i = 0; i < 7; i++) if (!skipVector(512)) return null;
+  if (!readHashedArray(512)) return null;
+  const count = u32(at); at += 4;
+  if (count > 64 || at + count * 14 > end) return null;
+  const orders = [];
+  for (let i = 0; i < count; i++) {
+    const orderType = i32(at), hash = u32(at + 4), data2 = i32(at + 8), save = bytes[at + 12], rush = bytes[at + 13];
+    if (orderType < 0 || orderType > 4 || !hash || save > 1 || rush > 1) return null;
+    const type = ["train", "construct", "create", "prepare", "maintain"][orderType],
+      productionItem = CIV5_BUILDINGS[hash],
+      projectIndex = productionItem?.projectIndex,
+      production = type === "train" ? unitProduction.get(hash) : type === "create" && projectIndex != null ? projectProduction?.[projectIndex] : null;
+    orders.push({type, hash, name: productionItem?.type || CIV5_UNIT_TYPES[hash]?.type || null, production: Number.isFinite(production) ? Math.max(0, production) / 100 : null, data2, save: Boolean(save), rush: Boolean(rush)});
+    at += 14;
+  }
+  return orders;
 }
 
 async function parseSerializedMap(payload, {recoverMap = true, onProgress, onSection} = {}) {
