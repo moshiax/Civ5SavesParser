@@ -86,30 +86,6 @@ let eventReturnScrollY = null;
 let replayMapNavigator = null;
 let redrawSaveMapInPlace = null;
 let dragDepth = 0;
-function saveMapForDisplay(map) {
-  if (!map) return map;
-  const firstRecovered = map.tiles.findIndex((tile) => tile.recovered);
-  if (firstRecovered < 0) return map;
-  const cities = new Set();
-  let parsedTiles = 0, units = 0;
-  const tiles = map.tiles.map((tile, index) => {
-    if (index >= firstRecovered) return {
-      x: tile.x, y: tile.y, typeId: 6, plotTypeId: 3, units: [], dataUnavailable: true,
-    };
-    if (!tile.dataUnavailable) parsedTiles++;
-    units += tile.units?.length || 0;
-    if (tile.plotCity?.owner >= 0 && tile.plotCity?.id >= 0)
-      cities.add(`${tile.plotCity.owner}:${tile.plotCity.id}`);
-    return tile;
-  });
-  return {
-    ...map,
-    tiles,
-    parsedTiles,
-    complete: false,
-    entities: {units, cities: cities.size},
-  };
-}
 const themeToggle = $("#themeToggle"),
   themePreference = window.matchMedia?.("(prefers-color-scheme: dark)");
 const readThemeChoice = () => {
@@ -1212,7 +1188,6 @@ function renderTab(tab, { navigate = false } = {}) {
         replaySections.set(name, section);
         replaySectionContents.set(name, content);
       }
-      observeSectionNavigation();
       const renderSection = (name) => {
         if (replaySectionsRendered.has(name)) return;
         const content = replaySectionContents.get(name);
@@ -1285,7 +1260,7 @@ function renderTab(tab, { navigate = false } = {}) {
       replaySectionsRendered.add(name);
       if (name === "map" && current.saveMap) {
         const turn = current.header.turn;
-        const displayMap = saveMapForDisplay(current.saveMap);
+        const displayMap = current.saveMap;
         renderReplayTab("map", { header: { startTurn: turn, endTurn: turn, players: current.header.players, turn, saveMode: true }, replay: {...displayMap, events: []} }, content);
         const integrityFindings = (current.saveMap.integrityFindings || current.saveMap.anomalies)
           .filter((item) => item.type !== "plot-record-decode-error");
