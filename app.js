@@ -1151,6 +1151,8 @@ function render(d) {
     ["Game speed", gameEnumLabel(h.speed, "GAMESPEED_")],
     ["World size", h.worldSize],
     ["Map script", h.mapScript],
+    ["Map seed", h.mapRandomSeed ?? "Unavailable"],
+    ["Generator seed", h.mapGeneratorSeed ?? "Unavailable"],
     ["Header bytes", h.headerBytes],
     ["Compressed payload offset", h.compressedOffset],
     ["Compressed size", humanBytes(d.file.size - h.compressedOffset)],

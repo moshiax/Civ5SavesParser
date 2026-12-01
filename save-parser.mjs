@@ -16,6 +16,36 @@ function reportProgress(onProgress, phase, percent) {
   onProgress?.({phase, percent});
 }
 
+function formatSeedUptime(seed) {
+  const totalMinutes = Math.floor(seed / 60000),
+    days = Math.floor(totalMinutes / 1440),
+    hours = Math.floor((totalMinutes % 1440) / 60),
+    minutes = totalMinutes % 60;
+  return `${days}d ${hours}h ${minutes}m`;
+}
+
+function extractMapRandomSeed(bytes, endOffset, mapScript) {
+  const name = new TextEncoder().encode(mapScript);
+  if (!name.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let seed = null, at = 0;
+  while ((at = indexOfBytes(bytes, name, at)) >= 0 && at < endOffset) {
+    at++;
+    const scriptAt = at - 1;
+    if (scriptAt < 10 || scriptAt + name.length + 16 > endOffset) continue;
+    if (view.getUint32(scriptAt - 4, true) !== name.length) continue;
+    if (bytes[scriptAt - 11] > 1 || bytes[scriptAt - 6] > 1 || bytes[scriptAt - 5] > 1) continue;
+    const archiveTail = scriptAt + name.length;
+    if (view.getUint32(archiveTail + 12, true) !== 64) continue;
+    const maxCityElimination = view.getInt32(archiveTail, true),
+      maxTurns = view.getInt32(archiveTail + 4, true),
+      minorCount = view.getInt32(archiveTail + 8, true);
+    if (maxCityElimination < 0 || maxCityElimination > 100000 || maxTurns < 0 || maxTurns > 100000 || minorCount < 0 || minorCount > 64) continue;
+    seed = view.getUint32(scriptAt - 10, true);
+  }
+  return seed;
+}
+
 async function findSerializedTeamIds(bytes, endOffset, statuses) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let best = null;
@@ -173,12 +203,25 @@ async function parseSave(bytes, filename, {recoverMap = true, onProgress, onSect
     throw new Error(
       `Compressed game payload not found or invalid: ${lastError || "no full-sized data stream"}`,
     );
+  const mapRandomSeed = extractMapRandomSeed(bytes, z, mapScript);
+  const mapGeneratorSeed = mapRandomSeed == null ? null : mapRandomSeed % 73637381;
   onSection?.({type: "header", file: {name: filename, size: bytes.length}, header: {
     saveVersion, gameVersion, build, turn, mode, civ, difficulty, startingEra, era,
-    speed, worldSize, mapScript,
+    speed, worldSize, mapScript, mapRandomSeed,
   }});
   reportProgress(onProgress, "Parsing map blocks", 18);
   const saveMap = await parseSerializedMap(payload, {recoverMap, onProgress, onSection});
+  if (mapRandomSeed != null && mapRandomSeed !== mapGeneratorSeed) {
+    const uptime = formatSeedUptime(mapRandomSeed);
+    saveMap.integrityFindings.push({
+      type: "map-random-seed-mismatch",
+      mapRandomSeed,
+      mapGeneratorSeed,
+      message: `Map seed ${mapRandomSeed} differs from generator seed ${mapGeneratorSeed}.
+Windows would need to have been running ${uptime} when the game started to generate this seed. 
+Do you trust this save?`,
+    });
+  }
   const sections = [];
   for (let i = 0; i <= delimiterOffsets.length; i++) {
     const start = i === 0 ? 0 : delimiterOffsets[i - 1] + 4,
@@ -311,6 +354,8 @@ async function parseSave(bytes, filename, {recoverMap = true, onProgress, onSect
       speed,
       worldSize,
       mapScript,
+      mapRandomSeed,
+      mapGeneratorSeed,
       headerBytes: p,
       compressedOffset: z,
       sectionCount: delimiterOffsets.length,
