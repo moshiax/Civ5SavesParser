@@ -7,6 +7,7 @@ import {
 } from "./save-parser.mjs";
 import {CIV5_BUILDINGS} from "./assets/civ5-buildings.js";
 import {CIV5_UNIT_TYPES} from "./assets/civ5-unit-types.js";
+import {CIV5_MAPSCRIPTS} from "./assets/civ5-mapscripts.js";
 window.CIV5_BUILDINGS = CIV5_BUILDINGS;
 function showNotification(message) {
   const notification = document.getElementById("notification");
@@ -32,6 +33,23 @@ const cityStateTraits = Object.fromEntries(
     trait,
   ]),
 );
+function cityStateIconMarkup(player) {
+  const name = player?.displayCiv || player?.shortName || player?.name || "",
+    trait = cityStateTraits[normalizeReplayName(name)],
+    icon = trait ? `${trait[0]}${trait.slice(1).toLowerCase()}` : "CIV_CS_ICON";
+  return `<span class="city-state-icon-pair"><img class="city-state-icon-trait" src="assets/civ5-icons/${esc(icon)}.png" alt="">${trait ? '<img class="city-state-icon-badge" src="assets/civ5-icons/CIV_CS_ICON.png" alt="">' : ""}</span>`;
+}
+function mapScriptDisplayText(key) {
+  return String(key || "")
+    .replace(/^TXT_KEY_MAP_OPTION_/, "")
+    .replace(/^TXT_KEY_MAP_SCRIPT_/, "")
+    .replace(/^TXT_KEY_MAP_/, "")
+    .replace(/^TXT_KEY_WORLD_/, "")
+    .replace(/^TXT_KEY_/, "")
+    .replaceAll("_", " ")
+    .toLowerCase()
+    .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+}
 const $ = (s) => document.querySelector(s);
 const DEBUG_STORAGE_KEY = "civ5-parser-debug";
 let debugEnabled = false;
@@ -572,7 +590,7 @@ function renderSaveCityScreen(city, map, players, religions = [], turn = null, s
     cityProgress = `<div class="city-border-progress"><svg viewBox="0 0 60 54"><defs><linearGradient id="border-gradient-${city.owner}-${city.id}" x1="0" y1="54" x2="0" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#990e93"/><stop offset="1" stop-color="#ffb3fd"/></linearGradient><clipPath id="border-fill-${city.owner}-${city.id}"><polygon points="30,2 57,16 57,38 30,52 3,38 3,16"/></clipPath></defs><polygon class="city-border-hex-base" points="30,2 57,16 57,38 30,52 3,38 3,16"/><rect class="city-border-hex-fill" x="3" y="${(54 - 50 * culturePercent / 100).toFixed(2)}" width="54" height="${(50 * culturePercent / 100).toFixed(2)}" clip-path="url(#border-fill-${city.owner}-${city.id})" fill="url(#border-gradient-${city.owner}-${city.id})"/><polygon class="city-border-hex-outline" points="30,2 57,16 57,38 30,52 3,38 3,16"/></svg><span><b>Border expansion</b><small>${cultureStored}${cultureThreshold ? ` / ${cultureThreshold}` : ""}</small></span></div>`,
     yieldCards = yieldNames.map((name, index) => `<div class="city-yield-card"><img src="assets/civ5-icons/${yieldIcons[index]}.png" alt=""><span>${name}</span><b>${totals[index]}</b>${index === 4 ? cityProgress : ""}</div>`).join("");
   const acquiredRow = city.acquired != null && city.acquired !== city.founded ? `<div class="city-fact-row"><span>Acquired</span><b>Turn ${city.acquired}</b></div>` : "";
-  return `<div class="city-screen" style="--city-color:${color};--city-border:${isCssColor(borderColor) ? borderColor : color};--unowned-alpha:${unownedOpacity / 100}"><div class="city-game-topbar"><span class="city-topbar-civ">${player?.civilization ? `<img src="assets/civ-icons/${esc(civilizationIconSlug(player.civilization))}.png" alt="">` : ""}</span><span class="city-topbar-owner">${esc(ownerName)}</span><span class="city-topbar-divider"></span><span class="city-topbar-spacer"></span><span class="city-topbar-turn">TURN ${turn ?? "—"}</span></div><div class="city-game-layout"><aside class="city-game-sidebar city-left-sidebar"><section class="city-game-panel city-population-panel"><div class="city-population-heading">${growthIcon}<div><b>${city.population} Citizens</b></div></div>${city.citizens?.defaultSpecialists ? `<div class="city-unemployed"><b>Unemployed citizens · ${city.citizens.defaultSpecialists}</b><small>Not assigned to a plot or building</small><span>${Array.from({length: city.citizens.defaultSpecialists}, (_, index) => `<i><img src="assets/city-specialist-icons/SPECIALIST_CITIZEN.png" alt=""></i>`).join("")}</span></div>` : ""}<div class="city-status-badges">${flags.map((flag) => `<span>${esc(flag)}</span>`).join("") || `<span>Growing city</span>`}</div>${city.citizens?.avoidGrowth ? `<div class="city-avoid-growth">Avoid Growth</div>` : ""}</section><section class="city-game-panel city-yield-panel"><h3>City yields</h3><div class="city-yield-grid">${yieldCards}</div></section><section class="city-game-panel city-facts-panel"><h3>City status</h3><div class="city-fact-row"><span>Food stored</span><b>${city.food == null ? "—" : (city.food / 100).toFixed(2).replace(/\.?0+$/, "")}</b></div><div class="city-fact-row"><span>Food carried over</span><b>${city.foodKept ?? "—"}</b></div><div class="city-fact-row"><span>Production stored</span><b>${city.overflowProduction == null ? "—" : productionValue(city.overflowProduction)}</b></div><div class="city-fact-row"><span>Founded</span><b>Turn ${city.founded ?? "—"}</b></div>${acquiredRow}<div class="city-fact-row"><span>Highest population</span><b>${city.highestPopulation ?? "—"}</b></div><h3 class="city-religion-heading">Religion</h3><div class="city-religion-list">${religionText.map((line) => `<div>${esc(line)}</div>`).join("")}</div></section>${currentProductionName ? `<section class="city-game-panel city-production-panel"><h3>Production</h3><div class="city-current-production">${currentProductionIcon ? `<img src="${esc(currentProductionIcon)}" alt="">` : '<span class="city-building-mark">\u25a6</span>'}<div><b>${esc(currentProductionName)}</b>${currentProductionStored != null ? `<span class="city-production-progress"><i style="width:${currentProductionPercent.toFixed(2)}%"></i></span><small>${currentProductionStored}${currentProductionCost ? ` / ${currentProductionCost}` : ""} production${currentProductionCost ? "" : " invested"}</small>` : ""}</div></div></section>` : ""}</aside><main class="city-world-panel"><div class="city-world-banner"><small>${esc(ownerName)}</small>${statusIcons ? `<div class="city-status-icons">${statusIcons}</div>` : ""}${cityNavigation.length > 1 ? `<button class="city-nav-arrow is-prev" type="button" data-city-step="-1">‹</button>` : ""}${cityShield ? `<div class="city-shield-row">${cityShield}</div>` : ""}<h1>${esc(saveCityDisplayName(city.name))}${religionInfo?.name ? ` <img class="city-banner-religion" src="assets/religion-icons/${esc(religionInfo.name.replaceAll(" ", "_"))}.png" alt="">` : ""}</h1>${cityNavigation.length > 1 ? `<button class="city-nav-arrow is-next" type="button" data-city-step="1">›</button>` : ""}<div>${flags.map((flag) => `<span>${esc(flag)}</span>`).join(" · ") || `Population ${city.population}`}</div></div><div class="city-world-map">${plotCards}</div><div class="city-world-legend"><span><i class="owned"></i>City territory</span><span><img src="assets/civ5-icons/Population.png" alt="">Citizen</span><span><img src="assets/civ5-icons/Lock.png" alt="">Forced citizen</span><label class="city-unowned-opacity">Unowned tiles <input class="city-unowned-opacity-input" type="range" min="0" max="100" value="${unownedOpacity}"><output>${unownedOpacity}%</output></label></div><button class="city-return-button" type="button">RETURN TO MAP</button></main><aside class="city-game-sidebar city-right-sidebar"><section class="city-game-panel city-buildings-panel"><h3>Buildings and wonders <small>${completedBuildings.filter((item) => item.real || item.free).length}</small></h3><div class="city-building-list">${buildingCards}</div></section></div></div>`;
+  return `<div class="city-screen" style="--city-color:${color};--city-border:${isCssColor(borderColor) ? borderColor : color};--unowned-alpha:${unownedOpacity / 100}"><div class="city-game-topbar"><span class="city-topbar-civ">${isMinor ? cityStateIconMarkup(player) : player?.civilization ? `<img src="assets/civ-icons/${esc(civilizationIconSlug(player.civilization))}.png" alt="">` : ""}</span><span class="city-topbar-owner">${esc(ownerName)}</span><span class="city-topbar-divider"></span><span class="city-topbar-spacer"></span><span class="city-topbar-turn">TURN ${turn ?? "—"}</span></div><div class="city-game-layout"><aside class="city-game-sidebar city-left-sidebar"><section class="city-game-panel city-population-panel"><div class="city-population-heading">${growthIcon}<div><b>${city.population} Citizens</b></div></div>${city.citizens?.defaultSpecialists ? `<div class="city-unemployed"><b>Unemployed citizens · ${city.citizens.defaultSpecialists}</b><small>Not assigned to a plot or building</small><span>${Array.from({length: city.citizens.defaultSpecialists}, (_, index) => `<i><img src="assets/city-specialist-icons/SPECIALIST_CITIZEN.png" alt=""></i>`).join("")}</span></div>` : ""}<div class="city-status-badges">${flags.map((flag) => `<span>${esc(flag)}</span>`).join("") || `<span>Growing city</span>`}</div>${city.citizens?.avoidGrowth ? `<div class="city-avoid-growth">Avoid Growth</div>` : ""}</section><section class="city-game-panel city-yield-panel"><h3>City yields</h3><div class="city-yield-grid">${yieldCards}</div></section><section class="city-game-panel city-facts-panel"><h3>City status</h3><div class="city-fact-row"><span>Food stored</span><b>${city.food == null ? "—" : (city.food / 100).toFixed(2).replace(/\.?0+$/, "")}</b></div><div class="city-fact-row"><span>Food carried over</span><b>${city.foodKept ?? "—"}</b></div><div class="city-fact-row"><span>Production stored</span><b>${city.overflowProduction == null ? "—" : productionValue(city.overflowProduction)}</b></div><div class="city-fact-row"><span>Founded</span><b>Turn ${city.founded ?? "—"}</b></div>${acquiredRow}<div class="city-fact-row"><span>Highest population</span><b>${city.highestPopulation ?? "—"}</b></div><h3 class="city-religion-heading">Religion</h3><div class="city-religion-list">${religionText.map((line) => `<div>${esc(line)}</div>`).join("")}</div></section>${currentProductionName ? `<section class="city-game-panel city-production-panel"><h3>Production</h3><div class="city-current-production">${currentProductionIcon ? `<img src="${esc(currentProductionIcon)}" alt="">` : '<span class="city-building-mark">\u25a6</span>'}<div><b>${esc(currentProductionName)}</b>${currentProductionStored != null ? `<span class="city-production-progress"><i style="width:${currentProductionPercent.toFixed(2)}%"></i></span><small>${currentProductionStored}${currentProductionCost ? ` / ${currentProductionCost}` : ""} production${currentProductionCost ? "" : " invested"}</small>` : ""}</div></div></section>` : ""}</aside><main class="city-world-panel"><div class="city-world-banner"><small>${esc(ownerName)}</small>${statusIcons ? `<div class="city-status-icons">${statusIcons}</div>` : ""}${cityNavigation.length > 1 ? `<button class="city-nav-arrow is-prev" type="button" data-city-step="-1">‹</button>` : ""}${cityShield ? `<div class="city-shield-row">${cityShield}</div>` : ""}<h1>${esc(saveCityDisplayName(city.name))}${religionInfo?.name ? ` <img class="city-banner-religion" src="assets/religion-icons/${esc(religionInfo.name.replaceAll(" ", "_"))}.png" alt="">` : ""}</h1>${cityNavigation.length > 1 ? `<button class="city-nav-arrow is-next" type="button" data-city-step="1">›</button>` : ""}<div>${flags.map((flag) => `<span>${esc(flag)}</span>`).join(" · ") || `Population ${city.population}`}</div></div><div class="city-world-map">${plotCards}</div><div class="city-world-legend"><span><i class="owned"></i>City territory</span><span><img src="assets/civ5-icons/Population.png" alt="">Citizen</span><span><img src="assets/civ5-icons/Lock.png" alt="">Forced citizen</span><label class="city-unowned-opacity">Unowned tiles <input class="city-unowned-opacity-input" type="range" min="0" max="100" value="${unownedOpacity}"><output>${unownedOpacity}%</output></label></div><button class="city-return-button" type="button">RETURN TO MAP</button></main><aside class="city-game-sidebar city-right-sidebar"><section class="city-game-panel city-buildings-panel"><h3>Buildings and wonders <small>${completedBuildings.filter((item) => item.real || item.free).length}</small></h3><div class="city-building-list">${buildingCards}</div></section></div></div>`;
 }
 function yieldReplayTask() {
   if (typeof globalThis.scheduler?.yield === "function") return globalThis.scheduler.yield();
@@ -1128,7 +1146,23 @@ function render(d) {
   if (d.kind === "replay") return renderReplay(d);
   setAvailableTabs(["summary", "map", "players", "strings"]);
   const h = d.header,
-    p = d.payload;
+    p = d.payload,
+    mapScriptFile = (h.mapScript || "").split(/[\\/]/).pop().toLowerCase(),
+    mapScriptDefinition = CIV5_MAPSCRIPTS[mapScriptFile],
+    visibleMapOptions = h.mapOptions == null
+      ? null
+      : mapScriptDefinition
+        ? [
+            ...mapScriptDefinition.options.map((option, index) => {
+              const id = String(index + 1),
+                saved = h.mapOptions.find((entry) => entry.name === id);
+              return {name: option.name, values: option.values, value: saved?.value ?? option.defaultValue};
+            }),
+            ...h.mapOptions
+              .filter((entry) => !mapScriptDefinition.options.some((_, index) => entry.name === String(index + 1)))
+              .map((entry) => ({name: `Option ID ${entry.name}`, value: entry.value})),
+          ]
+        : h.mapOptions.map((option) => ({name: `Option ID ${option.name}`, value: option.value}));
   $("#saveTitle").textContent =
     gameEnumLabel(h.civ, "CIVILIZATION_") || "Civ V save";
   $("#savePath").textContent = d.file.name;
@@ -1144,7 +1178,6 @@ function render(d) {
     ["Build", h.build],
     ["Turn", h.turn],
     ["Game mode", gameModeLabel(h.mode)],
-    ["Player civilization", gameEnumLabel(h.civ, "CIVILIZATION_")],
     ["Difficulty", gameEnumLabel(h.difficulty, "HANDICAP_")],
     ["Starting era", gameEnumLabel(h.startingEra, "ERA_")],
     ["Current era", gameEnumLabel(h.era, "ERA_")],
@@ -1153,10 +1186,18 @@ function render(d) {
     ["Map script", h.mapScript],
     ["Map seed", h.mapRandomSeed ?? "Unavailable"],
     ["Generator seed", h.mapGeneratorSeed ?? "Unavailable"],
-    ["Header bytes", h.headerBytes],
-    ["Compressed payload offset", h.compressedOffset],
-    ["Compressed size", humanBytes(d.file.size - h.compressedOffset)],
-    ["Decompressed size", humanBytes(p.bytes)],
+    ...(visibleMapOptions == null
+      ? [["Map script options", "Unavailable"]]
+      : visibleMapOptions.length
+        ? visibleMapOptions.map(({name, values, value}) => [
+            name.startsWith("Option ID ")
+              ? name
+              : name === "TXT_KEY_MAP_OPTION_SEA_LEVEL"
+                ? "Map sea level"
+                : mapScriptDisplayText(name),
+            values?.[value - 1] ? mapScriptDisplayText(values[value - 1]) : value,
+          ])
+        : [["Map script options", "None"]]),
   ];
   renderFacts(fields);
   renderLobbyOptions(h.lobbyOptions || []);
@@ -1273,8 +1314,9 @@ function drawPlayers(players, cityStates = null) {
         civKey = p.iconKey || civ.replace(/^CIVILIZATION_/, "").toLowerCase();
       const [badgeColor, badgeSecondary] = civBadgeColors(p);
       const badgeStyle = `--civ-hue:${hue};--civ-color:${badgeColor};--civ-secondary:${badgeSecondary}`;
-      const mark =
-        p.iconAvailable === false || civ.startsWith("MINOR_CIV_")
+      const mark = civ === "CIVILIZATION_MINOR"
+        ? `<span class="civ-mark city-state-player-mark">${cityStateIconMarkup(p)}</span>`
+        : p.iconAvailable === false || civ.startsWith("MINOR_CIV_")
           ? `<span class="civ-mark civ-mark-fallback" style="${badgeStyle}">${esc(short)}</span>`
           : `<img class="civ-mark civ-mark-image" style="${badgeStyle}" src="./assets/civ-icons/${esc(civKey)}.png" alt="${esc(label)} emblem" title="${esc(label)}"><span hidden class="civ-mark civ-mark-fallback" style="${badgeStyle}">${esc(short)}</span>`;
       const subtitle = isReplay

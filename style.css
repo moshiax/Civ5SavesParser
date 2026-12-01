@@ -927,8 +927,12 @@ input[type="range"]:disabled { cursor: progress; opacity: .55; }
 .city-details-content { width: 100%; height: 100%; max-height: none; overflow: hidden; overscroll-behavior: contain; }
 .city-screen { --city-color: #8b7144; display: flex; width: 100%; height: 100%; min-height: 0; flex-direction: column; overflow: hidden; background: radial-gradient(ellipse at 53% 48%, #3e4e4b, #20292c 58%, #111518); color: #e6dfcf; font-family: var(--sans); }
 .city-game-topbar { z-index: 2; display: flex; height: 40px; flex: 0 0 40px; align-items: center; gap: 10px; padding: 0 48px 0 12px; border-bottom: 1px solid #84704d; background: linear-gradient(#090c0e, #1d2426); box-shadow: 0 2px 7px #0009; color: #e9d9ad; font: 12px var(--sans); }
-.city-topbar-civ { display: grid; width: 28px; height: 28px; place-items: center; border: 1px solid #a58950; border-radius: 50%; overflow: hidden; background: #263238; }
+.city-topbar-civ { position: relative; display: grid; width: 28px; height: 28px; place-items: center; border: 1px solid #a58950; border-radius: 50%; overflow: hidden; background: #263238; }
 .city-topbar-civ img { width: 100%; height: 100%; object-fit: contain; }
+.city-state-icon-pair { position: relative; display: block; width: 100%; height: 100%; }
+.city-state-icon-pair .city-state-icon-trait { width: 76%; height: 76%; margin: 12%; }
+.city-state-icon-pair .city-state-icon-badge { position: absolute; right: 0; bottom: 0; width: 42%; height: 42%; border: 1px solid #a58950; border-radius: 50%; background: #263238; }
+.city-state-player-mark { width: 40px; height: 40px; }
 .city-topbar-owner { font-weight: 700; }
 .city-topbar-divider { width: 1px; height: 22px; background: #84704d; }
 .city-topbar-title { color: #bcaa7c; font-size: 10px; letter-spacing: .18em; }

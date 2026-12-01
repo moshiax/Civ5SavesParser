@@ -46,6 +46,43 @@ function extractMapRandomSeed(bytes, endOffset, mapScript) {
   return seed;
 }
 
+function extractMapScriptOptions(bytes, endOffset, build) {
+  if (!build) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    decoder = new TextDecoder("utf-8"),
+    versionBytes = new TextEncoder().encode(`${build} FINAL_RELEASE`);
+  let versionAt = indexOfBytes(bytes, versionBytes, 4);
+  while (versionAt >= 4 && versionAt < endOffset) {
+    const stringAt = versionAt - 4;
+    if (view.getUint32(stringAt, true) === versionBytes.length && versionAt + versionBytes.length <= endOffset) break;
+    versionAt = indexOfBytes(bytes, versionBytes, versionAt + 1);
+  }
+  if (versionAt < 4 || versionAt >= endOffset) return null;
+
+  // FString name followed with selection index.
+  const optionsEnd = versionAt - 4;
+  for (let start = 4; start + 4 <= optionsEnd; start++) {
+    const count = view.getUint32(start, true);
+    if (count > 128) continue;
+    let cursor = start + 4;
+    const options = [];
+    let valid = true;
+    for (let i = 0; i < count; i++) {
+      if (cursor + 4 > optionsEnd) { valid = false; break; }
+      const length = view.getUint32(cursor, true);
+      cursor += 4;
+      if (!length || length > 63 || cursor + length + 4 > optionsEnd) { valid = false; break; }
+      const name = decoder.decode(bytes.subarray(cursor, cursor + length));
+      if (!/^[A-Za-z0-9_.:-]+$/.test(name)) { valid = false; break; }
+      cursor += length;
+      options.push({name, value: view.getInt32(cursor, true)});
+      cursor += 4;
+    }
+    if (valid && cursor === optionsEnd) return options;
+  }
+  return null;
+}
+
 async function findSerializedTeamIds(bytes, endOffset, statuses) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let best = null;
@@ -205,9 +242,10 @@ async function parseSave(bytes, filename, {recoverMap = true, onProgress, onSect
     );
   const mapRandomSeed = extractMapRandomSeed(bytes, z, mapScript);
   const mapGeneratorSeed = mapRandomSeed == null ? null : mapRandomSeed % 73637381;
+  const mapOptions = extractMapScriptOptions(bytes, z, build);
   onSection?.({type: "header", file: {name: filename, size: bytes.length}, header: {
     saveVersion, gameVersion, build, turn, mode, civ, difficulty, startingEra, era,
-    speed, worldSize, mapScript, mapRandomSeed,
+    speed, worldSize, mapScript, mapRandomSeed, mapGeneratorSeed, mapOptions,
   }});
   reportProgress(onProgress, "Parsing map blocks", 18);
   const saveMap = await parseSerializedMap(payload, {recoverMap, onProgress, onSection});
@@ -356,6 +394,7 @@ Do you trust this save?`,
       mapScript,
       mapRandomSeed,
       mapGeneratorSeed,
+      mapOptions,
       headerBytes: p,
       compressedOffset: z,
       sectionCount: delimiterOffsets.length,
